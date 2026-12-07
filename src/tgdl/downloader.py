@@ -24,6 +24,41 @@ PARALLEL_MIN_SIZE = 10 * 1024 * 1024  # これ以上のファイルを分割す�
 CHUNK = 512 * 1024                    # Telethon が 1 回に要求できる最大の大きさ
 
 
+# ウイルス対策ソフト・検索の索引・エクスプローラーのサムネイル作成などが、書き終えたばかりのファイルを
+# 少しの間開いていることがある。そのとき Windows は名前の変更・削除・開き直しを
+# 「別のプロセスが使用中」（WinError 32）などで断るので、少し待ってやり直す（合計およそ 15 秒）。
+LOCK_WINERRORS = (5, 32, 33)  # アクセス拒否 / 共有違反 / ロック違反
+LOCK_DELAYS = (0.1, 0.25, 0.5, 1, 1, 2, 2, 3, 5)
+
+
+def is_locked(e: BaseException) -> bool:
+    """ほかのソフトがファイルを使用中のときのエラーか。"""
+    return isinstance(e, OSError) and getattr(e, "winerror", None) in LOCK_WINERRORS
+
+
+LOCK_NOTE_AFTER = 1.5  # これ以上待つときだけ知らせる（ふつうは一瞬で空くので、毎回は知らせない）
+
+
+async def when_unlocked(fn, *args, on_wait=None):
+    """fn(*args) を実行する。ほかのソフトが使用中で断られたら、少し待ってやり直す。"""
+    waited = 0.0
+    for delay in (*LOCK_DELAYS, None):
+        try:
+            return fn(*args)
+        except OSError as e:
+            if delay is None or not is_locked(e):
+                raise
+            if on_wait is not None and waited >= LOCK_NOTE_AFTER:
+                on_wait()
+                on_wait = None  # 知らせるのは 1 回だけ
+            await asyncio.sleep(delay)
+            waited += delay
+
+
+class FileLockedError(RuntimeError):
+    """受け取りは終わったが、ほかのソフトが使用中で本来の名前にできなかった。"""
+
+
 def parallel_document(msg) -> tl.Document | None:
     """分割ダウンロードの対象ならその Document を返す。"""
     media = getattr(msg, "media", None)
@@ -84,6 +119,7 @@ class Downloader:
         self.force = force
         self._sem = semaphore or asyncio.Semaphore(cfg.concurrency)
         self._reserved: set[Path] = set()
+        self._cleanup: set[asyncio.Task] = set()  # 使用中で消せなかった途中のファイルを、あとで消すタスク
 
     async def download(self, chat: ChatInfo, messages: list, kinds: tuple[str, ...] | None = None) -> list[Result]:
         tasks = [self.download_message(chat, m, kinds) for m in messages]
@@ -147,11 +183,25 @@ class Downloader:
             self.reporter.progress(msg.id, current, total)
 
         try:
-            msg = await self._fetch_with_retry(chat, msg, part, on_progress)
-            os.replace(part, target)
-        except BaseException:
-            part.unlink(missing_ok=True)
-            raise
+            try:
+                msg = await self._fetch_with_retry(chat, msg, part, on_progress)
+            except BaseException:
+                self._discard_part(part)
+                raise
+            try:
+                await when_unlocked(os.replace, part, target, on_wait=lambda: self._note_locked(target))
+            except asyncio.CancelledError:
+                self._discard_part(part)
+                raise
+            except OSError as e:
+                if not is_locked(e):
+                    self._discard_part(part)
+                    raise
+                # 受け取ったデータは捨てずに残す（もう一度ダウンロードしなくて済むように）
+                raise FileLockedError(
+                    f"ほかのソフト（ウイルス対策ソフトなど）が使用中のため、名前を変えられませんでした。"
+                    f"受け取ったデータは {part} に残しています。名前の最後の .part を消せば使えます"
+                ) from e
         finally:
             self._reserved.discard(target)
 
@@ -159,10 +209,37 @@ class Downloader:
         self.store.mark_done(chat.id, msg.id, info.media_id, target, size)
         return Result(msg.id, "done", path=target, size=size)
 
+    def _note_locked(self, path: Path) -> None:
+        self.reporter.note(f"{path.name} をほかのソフトが使用中です。空くのを待っています…")
+
+    def _discard_part(self, part: Path) -> None:
+        """途中のファイルを消す。ほかのソフトが使用中なら、空いたときに消す。"""
+        try:
+            part.unlink(missing_ok=True)
+        except OSError as e:
+            if not is_locked(e):
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            task = loop.create_task(self._unlink_later(part))
+            self._cleanup.add(task)
+            task.add_done_callback(self._cleanup.discard)
+
+    @staticmethod
+    async def _unlink_later(part: Path) -> None:
+        try:
+            await when_unlocked(part.unlink, True)  # missing_ok=True
+        except OSError:
+            pass  # 消せなければ残す（次の保存は別の名前になる）
+
     async def _fetch_with_retry(self, chat: ChatInfo, msg, part: Path, on_progress):
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                with open(part, "wb") as f:
+                # やり直しのとき、前の回のファイルをほかのソフトがまだ開いていることがある
+                f = await when_unlocked(open, part, "wb", on_wait=lambda: self._note_locked(part))
+                with f:
                     await self._fetch(msg, f, on_progress)
                 return msg
             except errors.FloodWaitError as e:
