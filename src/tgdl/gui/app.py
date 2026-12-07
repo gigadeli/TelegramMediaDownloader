@@ -133,6 +133,7 @@ class MainWindow(QMainWindow):
         self.preview.save_requested.connect(lambda it: self.enqueue(self.media.chat, [it], force=bool(it.saved_path)))
         self.preview.step.connect(self._preview_step)
         self.queue.open_root.connect(self._open_root)
+        self.queue.retry_requested.connect(self._retry)
 
     # ---------------------------------------------------------- 起動
 
@@ -207,8 +208,18 @@ class MainWindow(QMainWindow):
         if chat is None or not items:
             return
         for it in items:
-            self.queue.add((chat.id, it.msg_id), it, chat.title)
+            self.queue.add((chat.id, it.msg_id), it, chat)
         spawn(self._download(chat, items, force), self.toast_error)
+
+    def _retry(self, rows) -> None:
+        """失敗した行をもう一度保存する。チャットごとにまとめて渡す。"""
+        by_chat: dict[int, tuple[ChatItem, list[MediaItem]]] = {}
+        for r in rows:
+            if r.state != "failed":
+                continue
+            by_chat.setdefault(r.chat.id, (r.chat, []))[1].append(r.item)
+        for chat, items in by_chat.values():
+            self.enqueue(chat, items)
 
     async def _download(self, chat: ChatItem, items: list[MediaItem], force: bool) -> None:
         dl = self.core.downloader(Reporter(self, chat.id))

@@ -103,6 +103,9 @@ QPushButton[variant="primary"]:hover {{ background: {ACCENT_HI}; }}
 QPushButton[variant="primary"]:disabled {{ background: {RAISED}; color: {FAINT}; }}
 QPushButton[variant="ghost"] {{ background: transparent; color: {MUTED}; padding: 6px 10px; }}
 QPushButton[variant="ghost"]:hover {{ background: {RAISED}; color: {TEXT}; }}
+QPushButton[variant="retry"] {{ background: {RAISED}; color: {ACCENT}; padding: 7px 10px; }}
+QPushButton[variant="retry"]:hover {{ background: {HOVER}; color: {ACCENT_HI}; }}
+#OverallBox {{ background: {SURFACE}; border-radius: 10px; }}
 QPushButton[variant="danger"] {{ background: transparent; color: {LOCK}; }}
 QPushButton[variant="danger"]:hover {{ background: {c(LOCK).darker(380).name()}; }}
 

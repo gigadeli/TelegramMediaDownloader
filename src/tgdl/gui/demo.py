@@ -77,6 +77,7 @@ class DemoCore(QObject):
         self.config_path = self.home / "config.toml"
         self.cfg = Config(api_id=1, api_hash="demo", root=self.home / "downloads", home=self.home)
         self.download_sem = asyncio.Semaphore(3)
+        self.attempts: dict[int, int] = {}  # 投稿番号 → 保存を試した回数（再取得の見本用）
 
     def has_api(self):
         return True
@@ -159,7 +160,7 @@ class DemoCore(QObject):
         return _image(item.extra.get("seed", 1), 1600, 1066)
 
     def downloader(self, reporter):
-        return _DemoDownloader(reporter, self.download_sem)
+        return _DemoDownloader(reporter, self.download_sem, self.attempts)
 
     @staticmethod
     def chat_info(chat):
@@ -170,8 +171,14 @@ class DemoCore(QObject):
 
 
 class _DemoDownloader:
-    def __init__(self, reporter, sem):
+    def __init__(self, reporter, sem, attempts):
         self.reporter, self.sem, self.force = reporter, sem, False
+        self.attempts = attempts
+
+    @staticmethod
+    def fails_first(msg_id: int) -> bool:
+        """見本として、一部の投稿は 1 回目だけ途中で失敗させる。"""
+        return msg_id % 5 == 0
 
     async def download(self, chat, messages, kinds=None):
         return list(await asyncio.gather(*(self._one(m) for m in messages)))
@@ -180,9 +187,14 @@ class _DemoDownloader:
         async with self.sem:
             total = random.randint(2, 40) * 1_000_000
             self.reporter.start(msg.id, str(msg.id), total)
+            self.attempts[msg.id] = tries = self.attempts.get(msg.id, 0) + 1
             for i in range(1, 21):
                 await asyncio.sleep(0.08)
                 self.reporter.progress(msg.id, total * i // 20, total)
+                if i == 9 and tries == 1 and self.fails_first(msg.id):
+                    r = Result(msg.id, "failed", reason="接続が切れました（見本）")
+                    self.reporter.finish(msg.id, r)
+                    return r
             r = Result(msg.id, "done", Path.home() / ".tgdl-demo" / f"{msg.id}.jpg", size=total)
             self.reporter.finish(msg.id, r)
             return r
