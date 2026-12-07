@@ -1,0 +1,30 @@
+# tgdl の設定ファイル
+# 既定の場所: %APPDATA%\tgdl\config.toml  （`tgdl init` で作成されます）
+
+[telegram]
+# https://my.telegram.org → API development tools で取得した値
+api_id = 0
+api_hash = ""
+
+[download]
+# 保存先フォルダ
+root = "~/Downloads/tgdl"
+
+# 保存先のファイル名テンプレート（"/" でフォルダを区切る）
+# 使える項目: {chat_title} {chat_id} {date} {msg_id} {filename} {kind} {ext} {grouped_id}
+# {date} は日時の書式を指定できる: {date:%Y-%m-%d}
+template = "{chat_title}_{chat_id}/{date:%Y%m%d_%H%M%S}_{msg_id}_{filename}"
+
+# 同時にダウンロードするファイル数（多くしすぎるとアカウント制限の原因になります）
+concurrency = 3
+
+# `tgdl dump` と `tgdl list` で対象にする種類
+# photo / video / document / audio / voice / animation / sticker / video_note
+types = ["photo", "video", "document", "audio", "voice", "animation"]
+
+# 10MB 以上のファイルを何本に分けて同時にダウンロードするか（1〜8。1 で分割しない）
+# 大きな動画が速くなります。増やしすぎると Telegram から待機を指示されやすくなります
+parallel = 4
+
+# これより長い FloodWait（秒）を指示されたら、待たずに中断する
+max_flood_wait = 300

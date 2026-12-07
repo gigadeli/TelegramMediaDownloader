@@ -1,0 +1,807 @@
+"""中央: 選んだチャットのメディアをサムネイルで並べる。"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from datetime import datetime, time as dtime, timedelta
+
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QDate,
+    QItemSelection,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QAction, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCalendarWidget,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QMenu,
+    QSizePolicy,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+    QWidgetAction,
+)
+
+from ..media import format_size
+from . import icons
+from . import theme as T
+from .core import Core
+from .models import FILTERS, KIND_LABEL, ChatItem, MediaItem, fmt_day, fmt_duration
+from .widgets import button, chip, label, spawn
+
+PAGE = 60
+HINT = "クリックで選択。ドラッグや Shift+クリックでまとめて選べます。ダブルクリックで拡大。"
+TILE_TARGET = 196
+GAP = 3
+FADE_S = 0.22
+
+
+# ====================================================================== モデル
+
+class MediaModel(QAbstractListModel):
+    def __init__(self):
+        super().__init__()
+        self.items: list[MediaItem] = []
+        self._pos: dict[tuple[int, int], int] = {}
+
+    def clear(self) -> None:
+        self.beginResetModel()
+        self.items, self._pos = [], {}
+        self.endResetModel()
+
+    def append(self, new: list[MediaItem]) -> None:
+        new = [i for i in new if i.key not in self._pos]
+        if not new:
+            return
+        start = len(self.items)
+        self.beginInsertRows(QModelIndex(), start, start + len(new) - 1)
+        for i, item in enumerate(new, start):
+            self._pos[item.key] = i
+            self.items.append(item)
+        self.endInsertRows()
+        self._number_albums()
+
+    def _number_albums(self) -> None:
+        groups: dict[int, list[MediaItem]] = {}
+        for it in self.items:
+            if it.grouped_id:
+                groups.setdefault(it.grouped_id, []).append(it)
+        for members in groups.values():
+            members.sort(key=lambda m: m.msg_id)
+            for n, m in enumerate(members, 1):
+                m.album_index, m.album_count = n, len(members)
+
+    def changed(self, item: MediaItem) -> None:
+        row = self._pos.get(item.key)
+        if row is not None:
+            i = self.index(row)
+            self.dataChanged.emit(i, i)
+
+    def find(self, key) -> MediaItem | None:
+        row = self._pos.get(key)
+        return self.items[row] if row is not None else None
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.items)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        item = self.items[index.row()]
+        if role == Qt.ItemDataRole.UserRole:
+            return item
+        if role == Qt.ItemDataRole.ToolTipRole:
+            parts = [KIND_LABEL.get(item.kind, item.kind), item.date.strftime("%Y-%m-%d %H:%M"), format_size(item.size)]
+            if item.name:
+                parts.insert(0, item.name)
+            tip = "\n".join(parts)
+            if item.text:
+                tip += "\n\n" + item.text[:200]
+            return tip
+        return None
+
+
+# ====================================================================== タイル
+
+def _draw_cover(p: QPainter, pm: QPixmap, r: QRectF) -> None:
+    w, h = pm.width(), pm.height()
+    if not w or not h:
+        return
+    scale = max(r.width() / w, r.height() / h)
+    sw, sh = r.width() / scale, r.height() / scale
+    p.drawPixmap(r, pm, QRectF((w - sw) / 2, (h - sh) / 2, sw, sh))
+
+
+def _badge(p: QPainter, x: float, y: float, text: str, icon: str | None = None, *, color=T.TEXT,
+           anchor_right: bool = False, anchor_bottom: bool = True) -> None:
+    p.setFont(T.font(11, QFont.Weight.DemiBold))
+    fm = p.fontMetrics()
+    iw = 12 if icon else 0
+    w = fm.horizontalAdvance(text) + 14 + (iw + (4 if text else 0))
+    h = 20
+    bx = x - w if anchor_right else x
+    by = y - h if anchor_bottom else y
+    rect = QRectF(bx, by, w, h)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(T.c("#0C0D10", 200))
+    p.drawRoundedRect(rect, 10, 10)
+    tx = bx + 7
+    if icon:
+        icons.paint(p, icon, color, QRectF(tx, by + 4, 12, 12), 2.2)
+        tx += iw + 4
+    p.setPen(T.c(color))
+    p.drawText(QRectF(tx, by, w, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+
+class TileDelegate(QStyledItemDelegate):
+    def __init__(self, grid: "MediaGrid"):
+        super().__init__(grid)
+        self.grid = grid
+
+    def sizeHint(self, option, index):
+        return self.grid.gridSize()
+
+    def paint(self, p: QPainter, option, index):
+        item: MediaItem = index.data(Qt.ItemDataRole.UserRole)
+        r = QRectF(option.rect).adjusted(GAP, GAP, -GAP, -GAP)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        clip = QPainterPath()
+        clip.addRoundedRect(r, T.RADIUS_TILE, T.RADIUS_TILE)
+        p.setClipPath(clip)
+        p.fillRect(r, T.c(T.RAISED))
+
+        blur = item.extra.get("blur")
+        sharp = item.thumb if item.thumb_sharp else None
+        if blur is not None:
+            _draw_cover(p, blur, r)
+        if sharp is not None:
+            t0 = item.extra.get("fade")
+            alpha = 1.0 if t0 is None else min(1.0, (time.monotonic() - t0) / FADE_S)
+            if alpha < 1.0:
+                self.grid.keep_animating()
+            p.setOpacity(alpha)
+            _draw_cover(p, sharp, r)
+            p.setOpacity(1.0)
+        if blur is None and sharp is None:
+            self._placeholder(p, r, item)
+
+        # 種類の印（左下）
+        x0, y1 = r.left() + 8, r.bottom() - 8
+        if item.kind in ("video", "video_note"):
+            _badge(p, x0, y1, fmt_duration(item.duration), "play")
+        elif item.kind == "animation":
+            _badge(p, x0, y1, "GIF")
+        elif item.kind == "document" and (blur is not None or sharp is not None):
+            _badge(p, x0, y1, (item.ext or "").lstrip(".").upper() or "FILE")
+
+        if item.album_count > 1:
+            _badge(p, r.right() - 8, r.top() + 8, f"{item.album_index}/{item.album_count}",
+                   anchor_right=True, anchor_bottom=False)
+        if item.saved_path:
+            _badge(p, r.right() - 8, y1, "", "check", color=T.OK, anchor_right=True)
+        elif hover and item.size:
+            _badge(p, r.right() - 8, y1, format_size(item.size), anchor_right=True)
+
+        # 選択
+        if selected:
+            p.fillRect(r, T.c(T.ACCENT, 34))
+        elif hover:
+            p.fillRect(r, T.c("#FFFFFF", 14))
+        p.setClipping(False)
+        if selected:
+            pen = QPen(T.c(T.ACCENT), 3)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), T.RADIUS_TILE - 1, T.RADIUS_TILE - 1)
+        dot = QRectF(r.left() + 8, r.top() + 8, 22, 22)
+        if selected:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(T.c(T.ACCENT))
+            p.drawEllipse(dot)
+            icons.paint(p, "check", T.ON_ACCENT, dot.adjusted(4, 4, -4, -4), 2.8)
+        elif hover:
+            p.setPen(QPen(T.c("#FFFFFF", 225), 1.6))
+            p.setBrush(T.c("#000000", 70))
+            p.drawEllipse(dot.adjusted(1, 1, -1, -1))
+        p.restore()
+
+    def _placeholder(self, p: QPainter, r: QRectF, item: MediaItem) -> None:
+        icon = {"audio": "music", "voice": "mic"}.get(item.kind, "file")
+        cx = r.center().x()
+        icons.paint(p, icon, T.FAINT, QRectF(cx - 16, r.top() + r.height() * 0.24, 32, 32), 1.5)
+        ext = (item.ext or "").lstrip(".").upper()
+        p.setPen(T.c(T.MUTED))
+        p.setFont(T.font(18, QFont.Weight.DemiBold))
+        top = r.top() + r.height() * 0.24 + 40
+        if item.kind == "voice":
+            ext = fmt_duration(item.duration) or "ボイス"
+        p.drawText(QRectF(r.left(), top, r.width(), 26), Qt.AlignmentFlag.AlignCenter, ext or "FILE")
+        if item.name:
+            p.setFont(T.font(11))
+            p.setPen(T.c(T.FAINT))
+            fm = p.fontMetrics()
+            name = fm.elidedText(item.name, Qt.TextElideMode.ElideMiddle, int(r.width() - 20))
+            p.drawText(QRectF(r.left() + 10, top + 28, r.width() - 20, 18), Qt.AlignmentFlag.AlignCenter, name)
+
+
+# ====================================================================== グリッド
+
+class MediaGrid(QListView):
+    near_end = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setMovement(QListView.Movement.Static)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setFlow(QListView.Flow.LeftToRight)
+        self.setWrapping(True)
+        self.setSpacing(0)
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QListView.SelectionMode.MultiSelection)
+        self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(40)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.setMouseTracking(True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setDragEnabled(False)
+        self.setAutoScroll(False)  # ドラッグ中のスクロールは自前（_autoscroll_tick）で行う
+        self.setItemDelegate(TileDelegate(self))
+        self.setGridSize(QSize(TILE_TARGET, TILE_TARGET))
+
+        # 上に出る日付（スクロール中の位置がわかるように）
+        self.date_pill = QLabel(self.viewport())
+        self.date_pill.setStyleSheet(
+            f"background: rgba(12,13,16,215); color:{T.TEXT};"
+            "border-radius:13px; padding:4px 12px; font-weight:600; font-size:12px;"
+        )
+        self.date_pill.hide()
+
+        self._anim = QTimer(self, interval=16, timeout=self._tick)
+        self._animating = False
+        self.verticalScrollBar().valueChanged.connect(self._on_scroll)
+
+        # まとめて選択の状態
+        self._anchor: int | None = None   # Shift+クリックの起点
+        self._drag: dict | None = None
+        self._drag_pos = QPoint()
+        self._autoscroll = QTimer(self, interval=30, timeout=self._autoscroll_tick)
+
+    def keep_animating(self) -> None:
+        self._animating = True
+        if not self._anim.isActive():
+            self._anim.start()
+
+    def _tick(self) -> None:
+        if not self._animating:
+            self._anim.stop()
+        self._animating = False
+        self.viewport().update()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        w = self.viewport().width()
+        cols = max(2, round(w / TILE_TARGET))
+        side = (w - 1) // cols  # ぴったりだと折り返しが 1 列減るので 1px 余らせる
+        if self.gridSize().width() != side:
+            self.setGridSize(QSize(side, side))
+        self.update_date_pill()
+
+    def _on_scroll(self, value: int) -> None:
+        self.update_date_pill()
+        bar = self.verticalScrollBar()
+        if bar.maximum() - value < self.gridSize().height() * 3:
+            self.near_end.emit()
+
+    def update_date_pill(self) -> None:
+        idx = self.indexAt(QPoint(GAP + 4, GAP + 4))
+        if not idx.isValid():
+            idx = self.model().index(0, 0) if self.model() and self.model().rowCount() else QModelIndex()
+        item = idx.data(Qt.ItemDataRole.UserRole) if idx.isValid() else None
+        if item is None:
+            self.date_pill.hide()
+            return
+        self.date_pill.setText(fmt_day(item.date))
+        self.date_pill.adjustSize()
+        self.date_pill.move((self.viewport().width() - self.date_pill.width()) // 2, 12)
+        self.date_pill.show()
+        self.date_pill.raise_()
+
+    def selected_items(self) -> list[MediaItem]:
+        return [self.model().items[r] for r in sorted(self.selected_rows())]
+
+    # ---------------------------------------------------------- まとめて選択
+    # クリック       : 1 件を選ぶ／外す
+    # Shift+クリック : 前にクリックしたタイルから、ここまでをすべて選ぶ
+    # ドラッグ       : 押したタイルから今のタイルまでを、押したタイルと同じ状態（選ぶ／外す）にそろえる。
+    #                  上下の端に寄せると自動でスクロールする
+    # Esc            : 選択を解除（Ctrl+A で全選択は Qt 標準）
+
+    def selected_rows(self) -> set[int]:
+        return {i.row() for i in self.selectionModel().selectedIndexes()}
+
+    def set_rows(self, rows: set[int]) -> None:
+        """選択をまとめて置き換える（1 件ずつ選ぶより速く、通知も 1 回で済む）。"""
+        sel = QItemSelection()
+        m = self.model()
+        for first, last in _runs(sorted(rows)):
+            sel.select(m.index(first), m.index(last))
+        self.selectionModel().select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def select_rows(self, rows) -> None:
+        self.set_rows(self.selected_rows() | set(rows))
+
+    def _row_at(self, pos: QPoint, *, clamp: bool = False) -> int | None:
+        idx = self.indexAt(pos)
+        if idx.isValid():
+            return idx.row()
+        if clamp and self.model() and self.model().rowCount():
+            # 最後のタイルより下・右の空白にいるときは、最後のタイルとみなす
+            last = self.model().rowCount() - 1
+            rect = self.visualRect(self.model().index(last))
+            if pos.y() > rect.bottom() or (pos.y() >= rect.top() and pos.x() > rect.right()):
+                return last
+        return None
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            e.accept()  # 右クリックで選択が変わらないように（メニューは別に出る）
+            return
+        row = self._row_at(e.position().toPoint())
+        if row is None:
+            return
+        # 「現在の位置」は動かさない（動かすと Qt がそのタイルまで自動でスクロールし、
+        #  ダブルクリックやドラッグの途中で画面がずれる）
+        self.setFocus()
+        if e.modifiers() & Qt.KeyboardModifier.ShiftModifier and self._anchor is not None:
+            lo, hi = sorted((self._anchor, row))
+            self.select_rows(range(lo, hi + 1))
+            return
+        base = self.selected_rows()
+        self._drag = {"start": row, "last": None, "select": row not in base, "base": base}
+        self._anchor = row
+        self._drag_to_row(row)
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
+            self._drag_pos = e.position().toPoint()
+            row = self._row_at(self._drag_pos, clamp=True)
+            if row is not None:
+                self._drag_to_row(row)
+            edge = 48
+            y = self._drag_pos.y()
+            if y < edge or y > self.viewport().height() - edge:
+                if not self._autoscroll.isActive():
+                    self._autoscroll.start()
+            else:
+                self._autoscroll.stop()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        # 左ボタンは選択を自分で扱うので、Qt 標準の「離したときの選択処理」は通さない
+        self._drag = None
+        self._autoscroll.stop()
+        if e.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        row = self._row_at(e.position().toPoint())
+        if e.button() == Qt.MouseButton.LeftButton and row is not None:
+            self.doubleClicked.emit(self.model().index(row))
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.clearSelection()
+            return
+        super().keyPressEvent(e)
+
+    def _drag_to_row(self, row: int) -> None:
+        d = self._drag
+        if d is None or row == d["last"]:
+            return
+        d["last"] = row
+        lo, hi = sorted((d["start"], row))
+        span = set(range(lo, hi + 1))
+        self.set_rows(d["base"] | span if d["select"] else d["base"] - span)
+
+    def _autoscroll_tick(self) -> None:
+        if self._drag is None:
+            self._autoscroll.stop()
+            return
+        y, h = self._drag_pos.y(), self.viewport().height()
+        # 端に近いほど速く
+        step = -max(4, (48 - y) // 2) if y < 48 else max(4, (y - (h - 48)) // 2)
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() + step)
+        row = self._row_at(self._drag_pos, clamp=True)
+        if row is not None:
+            self._drag_to_row(row)
+
+
+def _runs(rows: list[int]):
+    """[1,2,3,7,8] → (1,3), (7,8)"""
+    if not rows:
+        return
+    start = prev = rows[0]
+    for r in rows[1:]:
+        if r != prev + 1:
+            yield start, prev
+            start = r
+        prev = r
+    yield start, prev
+
+
+# ====================================================================== 画面
+
+class _Empty(QWidget):
+    def __init__(self):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.addStretch(2)
+        self.title = label("", "heading")
+        self.body = label("", "muted", wrap=True)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.body.setMaximumWidth(420)
+        v.addWidget(self.title, alignment=Qt.AlignmentFlag.AlignHCenter)
+        v.addSpacing(6)
+        v.addWidget(self.body, alignment=Qt.AlignmentFlag.AlignHCenter)
+        v.addStretch(3)
+
+    def set(self, title: str, body: str = "") -> None:
+        self.title.setText(title)
+        self.body.setText(body)
+        self.body.setVisible(bool(body))
+
+
+class MediaView(QWidget):
+    save_requested = Signal(object, list)      # (ChatItem, [MediaItem])
+    preview_requested = Signal(object)         # MediaItem
+    error = Signal(str)
+
+    def __init__(self, core: Core | None):
+        super().__init__()
+        self.core = core
+        self.chat: ChatItem | None = None
+        self.kinds: tuple[str, ...] | None = None
+        self.until: datetime | None = None
+        self.search_text: str | None = None
+        self._gen = 0
+        self._loading = False
+        self._has_more = False
+        self._offset_id = 0
+        self._tasks: set[asyncio.Task] = set()
+
+        self.setObjectName("Main")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(28, 22, 22, 0)
+        v.setSpacing(14)
+
+        # 見出し
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        self.title = label("チャットを選んでください", "title")
+        self.lock = label("保存制限あり", "lockpill")
+        self.lock.hide()
+        self.count = label("", "muted")
+        head.addWidget(self.title)
+        head.addWidget(self.lock, alignment=Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch(1)
+        head.addWidget(self.count)
+        self.btn_reload = QToolButton()
+        self.btn_reload.setIcon(icons.icon("refresh", T.MUTED, 18))
+        self.btn_reload.setToolTip("読み込み直す")
+        self.btn_reload.clicked.connect(self.reload)
+        head.addWidget(self.btn_reload)
+        v.addLayout(head)
+
+        # 絞り込み
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+        self.kind_group = QButtonGroup(self)
+        for i, (text, kinds) in enumerate(FILTERS):
+            b = chip(text)
+            b.setChecked(i == 0)
+            b.kinds = kinds
+            self.kind_group.addButton(b)
+            bar.addWidget(b)
+        bar.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("本文を検索して Enter")
+        self.search.setMinimumWidth(120)
+        self.search.setMaximumWidth(240)
+        self.search.setClearButtonEnabled(True)
+        self.search.addAction(icons.icon("search", T.MUTED, 16), QLineEdit.ActionPosition.LeadingPosition)
+        bar.addWidget(self.search)
+        bar.addSpacing(6)
+
+        self.btn_date = QToolButton()
+        self.btn_date.setText("日付へ移動")
+        self.btn_date.setIcon(icons.icon("calendar", T.MUTED, 16))
+        self.btn_date.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_date.setProperty("chip", True)
+        self.btn_date.setStyleSheet("padding: 5px 10px;")
+        self.btn_date.setCheckable(True)
+        self.btn_date.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_date.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.btn_date)
+        self.calendar = QCalendarWidget()
+        self.calendar.setGridVisible(False)
+        self.calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        self.calendar.setMaximumDate(QDate.currentDate())
+        wa = QWidgetAction(menu)
+        wa.setDefaultWidget(self.calendar)
+        menu.addAction(wa)
+        self.act_clear_date = QAction("日付の指定をやめる", menu)
+        menu.addAction(self.act_clear_date)
+        self.btn_date.setMenu(menu)
+        bar.addWidget(self.btn_date)
+        v.addLayout(bar)
+
+        # 本体
+        self.stack = QStackedWidget()
+        self.model = MediaModel()
+        self.grid = MediaGrid()
+        self.grid.setModel(self.model)
+        self.empty = _Empty()
+        self.empty.set("チャットを選んでください",
+                       "左の一覧から選ぶと、写真や動画がここに並びます。保存制限のあるチャットには鍵の印が付いています。")
+        self.stack.addWidget(self.empty)
+        self.stack.addWidget(self.grid)
+        v.addWidget(self.stack, 1)
+
+        # 選択バー
+        sel = QWidget()
+        sel.setObjectName("SelBar")
+        sel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sel.setFixedHeight(64)
+        sel.setStyleSheet(f"#SelBar {{ border-top: 1px solid {T.LINE}; }}")
+        sh = QHBoxLayout(sel)
+        sh.setContentsMargins(0, 0, 6, 0)
+        sh.setSpacing(8)
+        self.sel_text = label(HINT, "muted")
+        self.sel_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # 狭いときは切れてよい
+        sh.addWidget(self.sel_text, 1)  # 空いた幅はこの文に回す（狭いときは右側が切れる）
+        self.btn_all = button("すべて選択", "ghost")
+        self.btn_none = button("選択を解除", "ghost")
+        self.btn_save = button("保存", "primary")
+        self.btn_save.setIcon(icons.icon("download", T.ON_ACCENT, 16))
+        self.btn_save.setMinimumWidth(140)
+        for b in (self.btn_all, self.btn_none, self.btn_save):
+            sh.addWidget(b)
+        v.addWidget(sel)
+
+        # 接続
+        self.kind_group.buttonClicked.connect(self._on_kind)
+        self.search.returnPressed.connect(self._on_search)
+        self.search.textChanged.connect(lambda t: (not t and self.search_text) and self._on_search())
+        self.calendar.clicked.connect(self._on_date)
+        self.act_clear_date.triggered.connect(self._clear_date)
+        self.grid.near_end.connect(self.load_more)
+        self.grid.selectionModel().selectionChanged.connect(self._update_selection)
+        self.grid.doubleClicked.connect(self._on_double)
+        self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self._context_menu)
+        self.btn_all.clicked.connect(self.grid.selectAll)
+        self.btn_none.clicked.connect(self.grid.clearSelection)
+        self.btn_save.clicked.connect(self._save)
+        self._update_selection()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # 狭いときは日付ボタンをアイコンだけにして、絞り込みの行に収める
+        compact = self.width() < 700
+        style = Qt.ToolButtonStyle.ToolButtonIconOnly if compact else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        if self.btn_date.toolButtonStyle() != style:
+            self.btn_date.setToolButtonStyle(style)
+            self.btn_date.setToolTip(self.btn_date.text() if compact else "")
+
+    # ---------------------------------------------------------- 読み込み
+
+    def set_chat(self, chat: ChatItem) -> None:
+        self.chat = chat
+        self.title.setText(chat.title)
+        self.lock.setVisible(bool(chat.protected))
+        self.reload()
+
+    def reload(self) -> None:
+        if self.chat is None:
+            return
+        self._gen += 1
+        for t in self._tasks:
+            t.cancel()
+        self._tasks.clear()
+        self.model.clear()
+        self._offset_id = 0
+        self._has_more = True
+        self._loading = False
+        self.grid._anchor = None
+        self.count.setText("")
+        self.empty.set("読み込んでいます…")
+        self.stack.setCurrentWidget(self.empty)
+        self._update_selection()
+        self.load_more()
+
+    def load_more(self) -> None:
+        if self._loading or not self._has_more or self.chat is None or self.core is None:
+            return
+        self._loading = True
+        self._track(spawn(self._load(self._gen), self._on_error))
+
+    def _track(self, task: asyncio.Task) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _on_error(self, text: str) -> None:
+        self._loading = False
+        self.error.emit(text)
+        if not self.model.items:
+            self.empty.set("読み込めませんでした", text)
+
+    async def _load(self, gen: int) -> None:
+        items = await self.core.media_page(
+            self.chat, kinds=self.kinds, until=self.until, search=self.search_text,
+            offset_id=self._offset_id, limit=PAGE,
+        )
+        if gen != self._gen:
+            return
+        self._loading = False
+        self._has_more = len(items) >= PAGE
+        if items:
+            self._offset_id = items[-1].msg_id
+        self.model.append(items)
+        self._update_count()
+        if not self.model.items:
+            self.empty.set("この条件に合うメディアはありません", "種類や日付の絞り込みを変えてみてください。")
+            return
+        self.stack.setCurrentWidget(self.grid)
+        self.grid.update_date_pill()
+        for it in items:
+            if not it.thumb_sharp:
+                self._track(spawn(self._thumb(it, gen)))
+        # 画面が埋まらなければ続きを読む
+        if self._has_more and self.grid.verticalScrollBar().maximum() == 0:
+            self.load_more()
+
+    async def _thumb(self, item: MediaItem, gen: int) -> None:
+        pm = await self.core.thumbnail(item)
+        if pm is None or gen != self._gen:
+            return
+        item.thumb, item.thumb_sharp = pm, True
+        item.extra["fade"] = time.monotonic()
+        self.model.changed(item)
+        self.grid.keep_animating()
+
+    def _update_count(self) -> None:
+        n = len(self.model.items)
+        more = "以上" if self._has_more else ""
+        self.count.setText(f"{n} 件{more}")
+
+    # ---------------------------------------------------------- 絞り込み
+
+    def _on_kind(self, btn) -> None:
+        self.kinds = btn.kinds
+        self.reload()
+
+    def _on_search(self) -> None:
+        text = self.search.text().strip() or None
+        if text != self.search_text:
+            self.search_text = text
+            self.reload()
+
+    def _on_date(self, qd: QDate) -> None:
+        d = datetime.combine(qd.toPython(), dtime.min) + timedelta(days=1)
+        self.until = d.astimezone()
+        self.btn_date.setText(f"{qd.month()}月{qd.day()}日 以前")
+        self.btn_date.setChecked(True)
+        self.btn_date.menu().hide()
+        self.reload()
+
+    def _clear_date(self) -> None:
+        self.until = None
+        self.btn_date.setText("日付へ移動")
+        self.btn_date.setChecked(False)
+        self.reload()
+
+    # ---------------------------------------------------------- 選択・保存
+
+    def _update_selection(self, *_):
+        items = self.grid.selected_items()
+        if items:
+            total = sum(i.size or 0 for i in items)
+            self.sel_text.setText(f"{len(items)} 件を選択中（合計 {format_size(total)}）")
+            self.btn_save.setText(f"{len(items)} 件を保存")
+        else:
+            self.sel_text.setText(HINT)
+            self.btn_save.setText("保存")
+        self.btn_save.setEnabled(bool(items))
+        self.btn_none.setVisible(bool(items))
+        self.btn_all.setVisible(bool(self.model.items))
+
+    def _save(self) -> None:
+        items = self.grid.selected_items()
+        if items and self.chat:
+            self.save_requested.emit(self.chat, items)
+            self.grid.clearSelection()
+
+    def _on_double(self, index: QModelIndex) -> None:
+        # 1 回目のクリックで切り替わった選択を元に戻してから拡大する
+        self.grid.selectionModel().select(index, QItemSelectionModel.SelectionFlag.Toggle)
+        self.preview_requested.emit(index.data(Qt.ItemDataRole.UserRole))
+
+    def _context_menu(self, pos: QPoint) -> None:
+        idx = self.grid.indexAt(pos)
+        if not idx.isValid():
+            return
+        item: MediaItem = idx.data(Qt.ItemDataRole.UserRole)
+        m = QMenu(self)
+        m.addAction("拡大して見る", lambda: self.preview_requested.emit(item))
+        m.addAction("これだけ保存", lambda: self.save_requested.emit(self.chat, [item]))
+        m.addSeparator()
+        day = item.date.date()
+        m.addAction(f"{fmt_day(item.date)}の投稿をすべて選択", lambda: self._select_day(day))
+        if item.grouped_id:
+            m.addAction("アルバムをすべて選択", lambda: self._select_album(item.grouped_id))
+        m.addAction("ここから上をすべて選択", lambda: self.grid.select_rows(range(0, idx.row() + 1)))
+        m.addAction("ここから下をすべて選択", lambda: self.grid.select_rows(range(idx.row(), len(self.model.items))))
+        if item.saved_path:
+            m.addSeparator()
+            m.addAction("保存したファイルの場所を開く", lambda: reveal(item.saved_path))
+        m.exec(self.grid.viewport().mapToGlobal(pos))
+
+    def _select_album(self, gid: int) -> None:
+        self.grid.select_rows(r for r, it in enumerate(self.model.items) if it.grouped_id == gid)
+
+    def _select_day(self, day) -> None:
+        self.grid.select_rows(r for r, it in enumerate(self.model.items) if it.date.date() == day)
+
+    def mark_saved(self, key, path: str) -> None:
+        item = self.model.find(key)
+        if item:
+            item.saved_path = path
+            self.model.changed(item)
+
+    def neighbors(self, item: MediaItem, step: int) -> MediaItem | None:
+        row = self.model._pos.get(item.key)
+        if row is None:
+            return None
+        nxt = row + step
+        if 0 <= nxt < len(self.model.items):
+            return self.model.items[nxt]
+        return None
+
+
+def reveal(path: str) -> None:
+    """エクスプローラーでファイルを選んだ状態で開く。"""
+    import subprocess
+
+    if os.name == "nt":
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(path)])

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tgdl"
+version = "0.2.0"
+description = "Telegram メディアダウンロード補助ツール"
+requires-python = ">=3.11"
+dependencies = [
+    "telethon>=1.36,<2",
+    "typer>=0.12",
+    "rich>=13",
+    "tomli-w>=1.0",
+    "PySide6-Essentials>=6.6",
+    "qasync>=0.27",
+]
+
+[project.optional-dependencies]
+fast = ["cryptg>=0.4"]
+dev = ["pytest>=8"]
+build = ["pyinstaller>=6.10"]
+
+[project.scripts]
+tgdl = "tgdl.cli:main"
+
+[project.gui-scripts]
+tgdl-gui = "tgdl.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.setuptools.package-data]
+tgdl = ["config.example.toml"]
