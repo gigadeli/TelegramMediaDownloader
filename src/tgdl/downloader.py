@@ -44,7 +44,7 @@ def split_ranges(size: int, parts: int, chunk: int = CHUNK) -> list[tuple[int, i
 @dataclass(frozen=True)
 class Result:
     msg_id: int
-    status: str  # done / skipped / failed
+    status: str  # done / skipped / failed / cancelled
     path: Path | None = None
     reason: str | None = None
     size: int | None = None
@@ -86,19 +86,24 @@ class Downloader:
         self._reserved: set[Path] = set()
 
     async def download(self, chat: ChatInfo, messages: list, kinds: tuple[str, ...] | None = None) -> list[Result]:
-        tasks = [self._guarded(chat, m, kinds) for m in messages]
+        tasks = [self.download_message(chat, m, kinds) for m in messages]
         return list(await asyncio.gather(*tasks))
 
-    async def _guarded(self, chat: ChatInfo, msg, kinds) -> Result:
-        async with self._sem:
-            try:
-                result = await self._download_one(chat, msg, kinds)
-            except Exception as e:  # 1 件の失敗で全体を止めない
-                result = Result(msg.id, "failed", reason=f"{type(e).__name__}: {e}")
-                info = media_info(msg)
-                self.store.mark_failed(chat.id, msg.id, info.media_id if info else None, result.reason)
-            self.reporter.finish(msg.id, result)
-            return result
+    async def download_message(self, chat: ChatInfo, msg, kinds: tuple[str, ...] | None = None) -> Result:
+        """1 件を保存する。このタスクを cancel() すると、途中のファイルを消して「中止」を知らせる。"""
+        try:
+            async with self._sem:
+                try:
+                    result = await self._download_one(chat, msg, kinds)
+                except Exception as e:  # 1 件の失敗で全体を止めない
+                    result = Result(msg.id, "failed", reason=f"{type(e).__name__}: {e}")
+                    info = media_info(msg)
+                    self.store.mark_failed(chat.id, msg.id, info.media_id if info else None, result.reason)
+        except asyncio.CancelledError:
+            self.reporter.finish(msg.id, Result(msg.id, "cancelled", reason="中止しました"))
+            raise
+        self.reporter.finish(msg.id, result)
+        return result
 
     def _reserve(self, path: Path) -> Path:
         """同時に走る他のダウンロードとも重ならないファイル名を確保する。"""

@@ -154,6 +154,8 @@ class RichReporter:
         elif result.status == "skipped":
             where = f"  {esc(str(result.path))}" if result.path else ""
             self.p.console.print(f"[dim]スキップ #{result.msg_id}  {esc(result.reason or '')}{where}[/]")
+        elif result.status == "cancelled":
+            self.p.console.print(f"[yellow]中止[/] #{result.msg_id}")
         else:
             self.p.console.print(f"[red]失敗[/] #{result.msg_id}  {esc(result.reason or '')}")
 

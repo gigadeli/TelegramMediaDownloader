@@ -72,6 +72,24 @@ def test_demo_screens(tmp_path):
         assert all(i.kind == "document" for i in win.media.model.items)
         win.grab().save(str(OUT / "5_files.png"))
 
+        # 左を閉じ、中央を 1 行ずつ、右をコンパクトにした組み合わせ。右の幅はドラッグで変えられる
+        win.media.kind_group.buttons()[0].click()
+        win.sidebar.set_collapsed(True, animate=False)
+        win.media.set_view_mode("list")
+        win.queue.set_view("compact")
+        win.split.setSizes([800, 420])
+        win._remember_queue_width()
+        await asyncio.sleep(1.0)
+        assert 400 <= win.queue.width() <= 440
+        assert win.state.get("queue_width") == win.queue.width()
+        assert win.state.get("sidebar_collapsed") is True and win.state.get("media_view") == "list"
+        win.grab().save(str(OUT / "9_compact.png"))
+        win.sidebar.set_collapsed(False, animate=False)
+        win.media.set_view_mode("large")
+        win.queue.set_view("detail")
+        win.media.kind_group.buttons()[4].click()
+        await asyncio.sleep(1.0)
+
         # 最小サイズでも絞り込みの行が重ならず、ボタンの文字が省略されない
         win.resize(win.minimumSize())
         await asyncio.sleep(0.3)

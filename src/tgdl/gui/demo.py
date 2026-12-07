@@ -181,7 +181,14 @@ class _DemoDownloader:
         return msg_id % 5 == 0
 
     async def download(self, chat, messages, kinds=None):
-        return list(await asyncio.gather(*(self._one(m) for m in messages)))
+        return list(await asyncio.gather(*(self.download_message(chat, m) for m in messages)))
+
+    async def download_message(self, chat, msg, kinds=None):
+        try:
+            return await self._one(msg)
+        except asyncio.CancelledError:
+            self.reporter.finish(msg.id, Result(msg.id, "cancelled", reason="中止しました"))
+            raise
 
     async def _one(self, msg):
         async with self.sem:

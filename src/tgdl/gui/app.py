@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPalette, QPixmap, QPainter
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QStackedWidget, QWidget
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPalette, QPixmap, QPainter, QShortcut
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QSplitter, QStackedWidget, QWidget
 
 from ..downloader import Result
 from ..config import ConfigError
@@ -60,17 +60,24 @@ class Reporter:
     def start(self, key, label, total):
         if row := self._row(key):
             row.start(total)
+        self.win.media.set_dl_state((self.chat_id, key), "running")
 
     def progress(self, key, current, total):
         if row := self._row(key):
             row.progress(current, total)
+        self.win.media.set_dl_state((self.chat_id, key), "running", frac=current / total if total else 0.0)
 
     def finish(self, key, result: Result):
         if row := self._row(key):
             row.finish(result)
+        mkey = (self.chat_id, key)
         if result.path:
-            self.win.media.mark_saved((self.chat_id, key), str(result.path))
+            self.win.media.mark_saved(mkey, str(result.path))
             self.win.preview.refresh_saved()
+        elif result.status == "failed":
+            self.win.media.set_dl_state(mkey, "failed", reason=result.reason)
+        else:
+            self.win.media.set_dl_state(mkey, None)
         self.win.queue.refresh_summary()
 
     def note(self, text):
@@ -106,9 +113,18 @@ class MainWindow(QMainWindow):
         self.sidebar = Sidebar()
         self.media = MediaView(core)
         self.queue = QueuePanel()
+        # 中央と右の境目はドラッグで動かせる（右の幅は覚えておく）
+        self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.setHandleWidth(5)
+        self.split.addWidget(self.media)
+        self.split.addWidget(self.queue)
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 0)
+        self.split.splitterMoved.connect(lambda *_: self._remember_queue_width())
         h.addWidget(self.sidebar)
-        h.addWidget(self.media, 1)
-        h.addWidget(self.queue)
+        h.addWidget(self.split, 1)
+        self._queue_width = int(self.state.get("queue_width", 0) or 0)
 
         self.splash = QWidget()
         self.splash.setObjectName("Root")
@@ -134,6 +150,16 @@ class MainWindow(QMainWindow):
         self.preview.step.connect(self._preview_step)
         self.queue.open_root.connect(self._open_root)
         self.queue.retry_requested.connect(self._retry)
+
+        # 表示方法などを覚えておく
+        self.sidebar.set_collapsed(bool(self.state.get("sidebar_collapsed", False)), animate=False)
+        self.sidebar.collapsed_changed.connect(lambda v: self.state.set("sidebar_collapsed", v))
+        self.media.set_view_mode(self.state.get("media_view", "large"))
+        self.media.view_mode_changed.connect(lambda m: self.state.set("media_view", m))
+        self.queue.set_view(self.state.get("queue_view", "detail"))
+        self.queue.set_filter(self.state.get("queue_filter", "all"))
+        self.queue.view_changed.connect(self._remember_queue_view)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=lambda: self.sidebar.set_collapsed(not self.sidebar.collapsed))
 
     # ---------------------------------------------------------- 起動
 
@@ -207,24 +233,38 @@ class MainWindow(QMainWindow):
     def enqueue(self, chat: ChatItem | None, items: list[MediaItem], force: bool = False) -> None:
         if chat is None or not items:
             return
+        rows = []
         for it in items:
-            self.queue.add((chat.id, it.msg_id), it, chat)
-        spawn(self._download(chat, items, force), self.toast_error)
+            rows.append(self.queue.add((chat.id, it.msg_id), it, chat))
+            self.media.set_dl_state(it.key, "waiting")
+        spawn(self._download(chat, items, rows, force), self.toast_error)
 
     def _retry(self, rows) -> None:
-        """失敗した行をもう一度保存する。チャットごとにまとめて渡す。"""
+        """失敗・中止した行をもう一度保存する。チャットごとにまとめて渡す。"""
         by_chat: dict[int, tuple[ChatItem, list[MediaItem]]] = {}
         for r in rows:
-            if r.state != "failed":
+            if not r.retryable:
                 continue
             by_chat.setdefault(r.chat.id, (r.chat, []))[1].append(r.item)
         for chat, items in by_chat.values():
             self.enqueue(chat, items)
 
-    async def _download(self, chat: ChatItem, items: list[MediaItem], force: bool) -> None:
-        dl = self.core.downloader(Reporter(self, chat.id))
+    async def _download(self, chat: ChatItem, items: list[MediaItem], rows, force: bool) -> None:
+        reporter = Reporter(self, chat.id)
+        dl = self.core.downloader(reporter)
         dl.force = force
-        results = await dl.download(self.core.chat_info(chat), [i.message for i in items])
+        info = self.core.chat_info(chat)
+        # 1 件ずつタスクにして、行の × で個別に止められるようにする
+        tasks = []
+        for it, row in zip(items, rows):
+            if row.cancel_requested:  # 始まる前に止められた
+                reporter.finish(it.msg_id, Result(it.msg_id, "cancelled", reason="中止しました"))
+                continue
+            row.task = asyncio.ensure_future(dl.download_message(info, it.message))
+            tasks.append(row.task)
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        results = [r for r in outcomes if isinstance(r, Result)]
+        cancelled = len(items) - len(results)
         done = sum(r.status == "done" for r in results)
         failed = sum(r.status == "failed" for r in results)
         skipped = len(results) - done - failed
@@ -235,7 +275,13 @@ class MainWindow(QMainWindow):
             parts.append(f"{skipped} 件は保存済みのため飛ばしました")
         if failed:
             parts.append(f"{failed} 件は保存できませんでした")
-        self.toast.show_text("。".join(parts) + "。")
+        if cancelled:
+            parts.append(f"{cancelled} 件を中止しました")
+        if parts:
+            self.toast.show_text("。".join(parts) + "。")
+        errors = [o for o in outcomes if isinstance(o, Exception) and not isinstance(o, asyncio.CancelledError)]
+        if errors:
+            raise errors[0]
 
     def _open_root(self) -> None:
         root = self.core.cfg.root if self.core.cfg else None
@@ -270,12 +316,32 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------- ウィンドウ
 
+    def _remember_queue_width(self) -> None:
+        self._queue_width = self.queue.width()
+        self.state.set("queue_width", self._queue_width)
+
+    def _remember_queue_view(self, view: str, flt: str) -> None:
+        self.state.set("queue_view", view)
+        self.state.set("queue_filter", flt)
+
+    def _apply_queue_width(self) -> None:
+        narrow = self.width() < 1300
+        want = self._queue_width or (236 if narrow else 320)
+        total = self.split.width()
+        if total > 0:
+            self.split.setSizes([max(1, total - want - self.split.handleWidth()), want])
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._apply_queue_width()
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        # 小さいウィンドウでは左右の欄を細くして、中央のメディア一覧を広く残す
+        # 小さいウィンドウでは左の欄を細くして、中央のメディア一覧を広く残す
         narrow = self.width() < 1300
-        self.sidebar.setFixedWidth(260 if narrow else 300)
-        self.queue.setFixedWidth(236 if narrow else 320)
+        self.sidebar.set_open_width(260 if narrow else 300)
+        if not self._queue_width:  # まだ幅を動かしていなければ、ウィンドウに合わせる
+            self._apply_queue_width()
         if self.preview.isVisible():
             self.preview.setGeometry(self.rect())
 

@@ -106,12 +106,19 @@ QPushButton[variant="ghost"]:hover {{ background: {RAISED}; color: {TEXT}; }}
 QPushButton[variant="retry"] {{ background: {RAISED}; color: {ACCENT}; padding: 7px 10px; }}
 QPushButton[variant="retry"]:hover {{ background: {HOVER}; color: {ACCENT_HI}; }}
 #OverallBox {{ background: {SURFACE}; border-radius: 10px; }}
+QPushButton[variant="stop"] {{ background: transparent; color: {MUTED}; padding: 7px 10px; }}
+QPushButton[variant="stop"]:hover {{ background: {c(LOCK).darker(380).name()}; color: {LOCK}; }}
 QPushButton[variant="danger"] {{ background: transparent; color: {LOCK}; }}
 QPushButton[variant="danger"]:hover {{ background: {c(LOCK).darker(380).name()}; }}
 
 QToolButton {{ background: transparent; border: 0; border-radius: {RADIUS_CTRL}px; padding: 6px; }}
 QToolButton:hover {{ background: {RAISED}; }}
 QToolButton:checked {{ background: {RAISED}; }}
+QToolButton[seg="true"] {{ padding: 5px; border-radius: 7px; }}
+QToolButton[seg="true"]:checked {{ background: {HOVER}; }}
+#SegGroup {{ background: {RAISED}; border-radius: 9px; }}
+QSplitter::handle {{ background: transparent; }}
+QSplitter::handle:hover, QSplitter::handle:pressed {{ background: rgba(242,165,65,90); }}
 QToolButton::menu-indicator {{ image: none; width: 0; }}
 
 QToolButton[chip="true"] {{

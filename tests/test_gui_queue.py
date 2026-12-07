@@ -96,7 +96,7 @@ def test_retry_button_and_row_click(panel):
     c.finish(Result(3, "failed", reason="切断"))
     b.finish(Result(2, "done", Path("b.jpg"), size=1))
     assert not panel.btn_retry.isHidden()
-    assert panel.btn_retry.text() == "失敗した 2 件を再取得"
+    assert panel.btn_retry.text() == "2 件を再取得"
     panel.btn_retry.click()
     assert sorted(r.item.msg_id for r in got[-1]) == [1, 3]
     click(c)
@@ -152,6 +152,109 @@ def test_demo_retry_end_to_end(app, tmp_path):
         assert not win.queue.failed_rows
         assert all(r.state == "done" for r in win.queue.rows.values())
         assert win.queue.btn_retry.isHidden()
+        win.close()
+
+    with loop:
+        loop.run_until_complete(run())
+    assert not errors, errors
+
+
+class FakeTask:
+    def __init__(self):
+        self.cancelled = False
+
+    def done(self):
+        return False
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def test_view_modes_change_row_height(panel):
+    a, = add(panel, 1)
+    assert a.height() == 62
+    seen = []
+    panel.view_changed.connect(lambda v, f: seen.append((v, f)))
+    panel.set_view("compact")
+    assert a.height() == 34
+    b, = add(panel, 2)  # 後から足した行も同じ表示
+    assert b.height() == 34
+    assert seen[-1] == ("compact", "all")
+    a.start(100)
+    a.progress(30, 100)
+    b.finish(Result(2, "failed", reason="x"))
+    panel.grab()  # コンパクト表示を描いても落ちない
+
+
+def test_filter_hides_rows(panel):
+    a, b, c = add(panel, 1, 2, 3)
+    a.finish(Result(1, "done", Path("a.jpg"), size=1))
+    b.finish(Result(2, "failed", reason="x"))
+    panel.set_filter("problem")
+    assert [r.isHidden() for r in (a, b, c)] == [True, False, True]
+    panel.set_filter("active")
+    assert [r.isHidden() for r in (a, b, c)] == [True, True, False]
+    c.finish(Result(3, "done", Path("c.jpg"), size=1))
+    assert c.isHidden() and not panel.empty.isHidden()  # 当てはまる行がなくなったら案内を出す
+    panel.set_filter("all")
+    assert not any(r.isHidden() for r in (a, b, c))
+
+
+def test_cancel_row_and_cancel_all(panel):
+    a, b, c = add(panel, 1, 2, 3)
+    a.task, b.task = FakeTask(), FakeTask()
+    a.start(100)
+    assert not panel.btn_stop.isHidden()
+    # 右端の × を押すと、その行だけ止める
+    pos = a.action_rect().center()
+    for kind, btns in ((QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                       (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        QApplication.sendEvent(a, QMouseEvent(kind, pos, QPointF(a.mapToGlobal(pos.toPoint())),
+                                              Qt.MouseButton.LeftButton, btns, Qt.KeyboardModifier.NoModifier))
+    assert a.task.cancelled and not b.task.cancelled
+    # 「残りを中止」は全部。タスクがまだない行も止める印が付く
+    panel.btn_stop.click()
+    assert b.task.cancelled and c.cancel_requested
+    a.finish(Result(1, "cancelled", reason="中止しました"))
+    b.finish(Result(2, "cancelled", reason="中止しました"))
+    c.finish(Result(3, "cancelled", reason="中止しました"))
+    assert panel.btn_stop.isHidden()
+    assert panel.overall.title_text() == "完了（中止あり）"
+    assert panel.btn_retry.text() == "3 件を再取得"  # 中止したものもやり直せる
+
+
+def test_demo_cancel_end_to_end(app, tmp_path):
+    """デモで、保存中の 1 件と待機中の 1 件を止める。他は最後まで保存される。"""
+    loop = qasync.QEventLoop(app, already_running=False)
+    asyncio.set_event_loop(loop)
+    errors: list[str] = []
+
+    async def run():
+        core = DemoCore()
+        core.home = tmp_path
+        win = MainWindow(core)
+        win.toast_error = errors.append
+        win.resize(1440, 900)
+        win.show()
+        await win.enter_workspace()
+        win.sidebar.select(-1001)
+        await asyncio.sleep(2.0)
+        items = [i for i in win.media.model.items if not _DemoDownloader.fails_first(i.msg_id)][:5]
+        win.enqueue(win.media.chat, items)
+        await asyncio.sleep(0.4)
+        rows = [win.queue.row(i.key) for i in items]
+        running = next(r for r in rows if r.state == "running")
+        waiting = next(r for r in rows if r.state == "waiting")
+        assert win.media.model.find(running.item.key).extra["dl"]["state"] == "running"
+        running.cancel()
+        waiting.cancel()
+        await asyncio.sleep(0.3)
+        assert running.state == waiting.state == "cancelled"
+        assert "dl" not in win.media.model.find(running.item.key).extra  # 一覧の「保存中」も消える
+        await asyncio.sleep(4.0)
+        others = [r for r in rows if r not in (running, waiting)]
+        assert all(r.state == "done" for r in others)
+        assert win.queue.overall.cancelled == 2
         win.close()
 
     with loop:

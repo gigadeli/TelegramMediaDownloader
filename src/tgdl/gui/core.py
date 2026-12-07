@@ -235,6 +235,10 @@ class Core(QObject):
                 item.thumb_sharp = item.thumb is not None
             done = self.store.done_path(chat.id, msg.id) if self.store else None
             item.saved_path = str(done) if done else None
+            if not done and self.store:
+                rec = self.store.get(chat.id, msg.id)
+                if rec and rec.status == "failed":  # 前回失敗したものは一覧でも目立たせる
+                    item.extra["dl"] = {"state": "failed", "reason": rec.error}
             items.append(item)
         return items
 
