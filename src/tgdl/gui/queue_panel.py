@@ -12,7 +12,7 @@ from . import icons
 from . import theme as T
 from .media_view import reveal
 from .models import ChatItem, MediaItem
-from .widgets import button, label
+from .widgets import button, label, name_icon
 
 ROW_H = {"detail": 62, "compact": 34}
 VIEWS = [("detail", "詳しく（サムネイルと進み具合）"), ("compact", "コンパクト（1 行ずつ）")]
@@ -243,7 +243,7 @@ class QueueRow(QWidget):
                 p.drawArc(ic.adjusted(1, 1, -1, -1), 90 * 16, -int(360 * 16 * frac))
         else:
             name, color = {"done": ("check", T.OK), "skipped": ("check", T.MUTED), "failed": ("alert", T.LOCK),
-                           "cancelled": ("stop", T.MUTED), "waiting": ("clock", T.FAINT)}[self.state]
+                           "cancelled": ("stop", T.MUTED), "waiting": ("clock", T.MUTED)}[self.state]
             icons.paint(p, name, color, ic, 2.0)
 
         tx = ic.right() + 10
@@ -399,7 +399,7 @@ class QueuePanel(QWidget):
 
         self.btn_view = QToolButton()
         self.btn_view.setIcon(icons.icon("rows", T.MUTED, 18))
-        self.btn_view.setToolTip("表示方法と絞り込み")
+        name_icon(self.btn_view, "表示方法と絞り込み")
         self.btn_view.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_view.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.btn_view)
@@ -426,7 +426,7 @@ class QueuePanel(QWidget):
 
         folder = QToolButton()
         folder.setIcon(icons.icon("folder", T.MUTED, 18))
-        folder.setToolTip("保存先のフォルダを開く")
+        name_icon(folder, "保存先のフォルダを開く")
         folder.setCursor(Qt.CursorShape.PointingHandCursor)
         folder.clicked.connect(self.open_root)
         head.addWidget(folder)

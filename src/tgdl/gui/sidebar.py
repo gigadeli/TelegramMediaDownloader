@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 from . import icons
 from . import theme as T
 from .models import CHAT_KIND_LABEL, ChatItem
-from .widgets import Mark, chip, label, paint_avatar
+from .widgets import Mark, chip, label, name_icon, paint_avatar
 
 ROW_H = 58
 RAIL_W = 68        # 閉じたときの幅（アバターだけを並べる）
@@ -204,6 +204,7 @@ class Sidebar(QWidget):
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("チャットを検索")
+        self.search.setAccessibleName("チャットを検索")
         self.search.addAction(icons.icon("search", T.MUTED, 16), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         v.addWidget(self.search)
@@ -256,7 +257,7 @@ class Sidebar(QWidget):
         acc.addWidget(self.account_name, 1)
         gear = self.gear = QToolButton()
         gear.setIcon(icons.icon("settings", T.MUTED, 18))
-        gear.setToolTip("設定")
+        name_icon(gear, "設定")
         gear.setCursor(Qt.CursorShape.PointingHandCursor)
         gear.clicked.connect(self.settings_clicked)
         acc.addWidget(gear)
@@ -313,7 +314,7 @@ class Sidebar(QWidget):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff if rail else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
     def _update_toggle_tip(self) -> None:
-        self.btn_toggle.setToolTip("チャット一覧を開く（Ctrl+B）" if self.collapsed else "チャット一覧を閉じる（Ctrl+B）")
+        name_icon(self.btn_toggle, "チャット一覧を開く（Ctrl+B）" if self.collapsed else "チャット一覧を閉じる（Ctrl+B）")
 
     def _paint_account_avatar(self, _):
         if not self._me:

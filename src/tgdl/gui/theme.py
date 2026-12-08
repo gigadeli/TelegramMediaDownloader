@@ -16,7 +16,7 @@ HOVER = "#2B303A"
 LINE = "#272B33"
 TEXT = "#E6E8EE"
 MUTED = "#8C92A1"
-FAINT = "#5B6170"
+FAINT = "#5B6170"     # 飾りの線・無効の文字だけに使う（地との差が 3:1 未満なので、読ませる文字には使わない）
 ACCENT = "#F2A541"    # セーフライトの琥珀
 ACCENT_HI = "#F8BA66"
 ON_ACCENT = "#21160A"
@@ -76,7 +76,7 @@ QMainWindow, QDialog, #Root {{ background: {BG}; }}
 QLabel[role="title"] {{ font-size: 20px; font-weight: 600; }}
 QLabel[role="heading"] {{ font-size: 15px; font-weight: 600; }}
 QLabel[role="muted"] {{ color: {MUTED}; }}
-QLabel[role="faint"] {{ color: {FAINT}; font-size: 12px; }}
+QLabel[role="faint"] {{ color: {MUTED}; font-size: 12px; }}
 QLabel[role="error"] {{ color: {LOCK}; }}
 QLabel[role="lockpill"] {{
     color: {LOCK}; background: {c(LOCK).darker(380).name()};
@@ -120,6 +120,15 @@ QToolButton[seg="true"]:checked {{ background: {HOVER}; }}
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:hover, QSplitter::handle:pressed {{ background: rgba(242,165,65,90); }}
 QToolButton::menu-indicator {{ image: none; width: 0; }}
+
+/* フォーカス枠（Tab で来たときに今どこにいるかを示す）。枠の 2px は余白から差し引き、大きさを変えない */
+QPushButton:focus {{ border: 2px solid {ACCENT}; padding: 6px 14px; }}
+QPushButton[variant="primary"]:focus {{ border-color: {TEXT}; }}
+QPushButton[variant="ghost"]:focus {{ padding: 4px 8px; }}
+QPushButton[variant="retry"]:focus, QPushButton[variant="stop"]:focus {{ padding: 5px 8px; }}
+QToolButton:focus {{ border: 2px solid {ACCENT}; padding: 4px; }}
+QToolButton[seg="true"]:focus {{ padding: 3px; }}
+QToolButton[chip="true"]:focus {{ padding: 3px 0px; }}
 
 QToolButton[chip="true"] {{
     background: transparent; color: {MUTED}; border-radius: 15px; padding: 5px 0px;

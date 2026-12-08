@@ -21,7 +21,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QAction, QFont, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCalendarWidget,
@@ -45,10 +45,11 @@ from . import icons
 from . import theme as T
 from .core import Core
 from .models import FILTERS, KIND_LABEL, ChatItem, MediaItem, fmt_day, fmt_duration
-from .widgets import button, chip, label, spawn
+from .widgets import button, chip, label, name_icon, spawn
 
 PAGE = 60
-HINT = "クリックで選択。ドラッグや Shift+クリックでまとめて選べます。ダブルクリックで拡大。"
+HINT = ("クリックで選択。ドラッグや Shift+クリックでまとめて選べます。ダブルクリックで拡大。\n"
+        "キーボードでは 矢印と Space で選択、Enter で拡大、Ctrl+S で保存。")
 TILE_TARGET = 196   # 大きいタイル
 TILE_SMALL = 116    # 小さいタイル（サムネイルだけ）
 LIST_H = 66         # 一覧（1 行ずつ）
@@ -112,6 +113,16 @@ class MediaModel(QAbstractListModel):
         item = self.items[index.row()]
         if role == Qt.ItemDataRole.UserRole:
             return item
+        if role == Qt.ItemDataRole.AccessibleTextRole:
+            # 読み上げソフト用の 1 行（タイルは絵で描くので、ここで中身を言葉にする）
+            parts = [item.name or KIND_LABEL.get(item.kind, item.kind),
+                     f"{item.date:%Y/%m/%d %H:%M}", format_size(item.size) if item.size else ""]
+            state = dl_state(item)
+            if state:
+                parts.append(_state_text(item, state))
+                if state == "failed":
+                    parts.append((item.extra.get("dl") or {}).get("reason") or "")
+            return "、".join(p for p in parts if p)
         if role == Qt.ItemDataRole.ToolTipRole:
             parts = [KIND_LABEL.get(item.kind, item.kind), item.date.strftime("%Y-%m-%d %H:%M"), format_size(item.size)]
             if item.name:
@@ -234,6 +245,16 @@ class TileDelegate(QStyledItemDelegate):
             self._paint_row(p, QRectF(option.rect), item, selected, hover)
         else:
             self._paint_tile(p, QRectF(option.rect), item, selected, hover, small=self.grid.mode == "small")
+        if option.state & QStyle.StateFlag.State_HasFocus and self.grid.kbd_focus:
+            # キーボードで動かしている「今の位置」。選択（琥珀）・保存済み（緑）・失敗（赤）と別の白い枠
+            pen = QPen(T.c(T.TEXT), 2)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            fr = QRectF(option.rect).adjusted(1, 1, -1, -1)
+            if self.grid.mode == "list":
+                fr = fr.adjusted(0, 1, -4, -1)
+            p.drawRoundedRect(fr, T.RADIUS_TILE + 1, T.RADIUS_TILE + 1)
         p.restore()
 
     # ---------------------------------------------------------- タイル
@@ -348,7 +369,7 @@ class TileDelegate(QStyledItemDelegate):
             p.drawEllipse(dot)
             icons.paint(p, "check", T.ON_ACCENT, dot.adjusted(4, 4, -4, -4), 2.8)
         else:
-            p.setPen(QPen(T.c(T.TEXT if hover else T.FAINT), 1.5))
+            p.setPen(QPen(T.c(T.TEXT if hover else T.MUTED), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(dot.adjusted(1, 1, -1, -1))
 
@@ -426,7 +447,7 @@ class TileDelegate(QStyledItemDelegate):
         p.drawText(QRectF(r.left(), top, r.width(), 26), Qt.AlignmentFlag.AlignCenter, ext or "FILE")
         if item.name:
             p.setFont(T.font(11))
-            p.setPen(T.c(T.FAINT))
+            p.setPen(T.c(T.MUTED))
             fm = p.fontMetrics()
             name = fm.elidedText(item.name, Qt.TextElideMode.ElideMiddle, int(r.width() - 20))
             p.drawText(QRectF(r.left() + 10, top + 28, r.width() - 20, 18), Qt.AlignmentFlag.AlignCenter, name)
@@ -436,6 +457,7 @@ class TileDelegate(QStyledItemDelegate):
 
 class MediaGrid(QListView):
     near_end = Signal()
+    open_requested = Signal(QModelIndex)  # Enter で拡大表示
 
     def __init__(self):
         super().__init__()
@@ -456,6 +478,7 @@ class MediaGrid(QListView):
         self.setDragEnabled(False)
         self.setAutoScroll(False)  # ドラッグ中のスクロールは自前（_autoscroll_tick）で行う
         self.mode = "large"
+        self.kbd_focus = False  # キーボードで操作中だけ「今の位置」の枠を出す
         self.setItemDelegate(TileDelegate(self))
         self.setGridSize(QSize(TILE_TARGET, TILE_TARGET))
 
@@ -588,6 +611,7 @@ class MediaGrid(QListView):
         if e.button() != Qt.MouseButton.LeftButton:
             e.accept()  # 右クリックで選択が変わらないように（メニューは別に出る）
             return
+        self._set_kbd_focus(False)
         row = self._row_at(e.position().toPoint())
         if row is None:
             return
@@ -632,10 +656,35 @@ class MediaGrid(QListView):
             self.doubleClicked.emit(self.model().index(row))
 
     def keyPressEvent(self, e):
+        self._set_kbd_focus(True)
         if e.key() == Qt.Key.Key_Escape:
             self.clearSelection()
             return
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not e.modifiers():
+            if self.currentIndex().isValid():
+                self.open_requested.emit(self.currentIndex())
+            return
         super().keyPressEvent(e)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        if e.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            self._set_kbd_focus(True)
+            if not self.currentIndex().isValid() and self.model() and self.model().rowCount():
+                # 見えている最初のタイルから始める（選択は変えない）
+                first = self.indexAt(QPoint(GAP + 4, GAP + 4))
+                if not first.isValid():
+                    first = self.model().index(0)
+                self.selectionModel().setCurrentIndex(first, QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self.viewport().update()
+
+    def _set_kbd_focus(self, on: bool) -> None:
+        if self.kbd_focus != on:
+            self.kbd_focus = on
+            self.viewport().update()
 
     def _drag_to_row(self, row: int) -> None:
         d = self._drag
@@ -745,7 +794,7 @@ class MediaView(QWidget):
             b.setCheckable(True)
             b.setChecked(mode == "large")
             b.setIcon(icons.icon(icon_name, T.MUTED, 17, active=T.TEXT))
-            b.setToolTip(f"表示: {tip}")
+            name_icon(b, f"表示: {tip}")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.mode = mode
             self.view_group.addButton(b)
@@ -753,7 +802,7 @@ class MediaView(QWidget):
         head.addWidget(seg)
         self.btn_reload = QToolButton()
         self.btn_reload.setIcon(icons.icon("refresh", T.MUTED, 18))
-        self.btn_reload.setToolTip("読み込み直す")
+        name_icon(self.btn_reload, "読み込み直す")
         self.btn_reload.clicked.connect(self.reload)
         head.addWidget(self.btn_reload)
         v.addLayout(head)
@@ -771,6 +820,7 @@ class MediaView(QWidget):
         bar.addStretch(1)
         self.search = QLineEdit()
         self.search.setPlaceholderText("本文を検索して Enter")
+        self.search.setAccessibleName("本文を検索")
         self.search.setMinimumWidth(120)
         self.search.setMaximumWidth(240)
         self.search.setClearButtonEnabled(True)
@@ -789,6 +839,9 @@ class MediaView(QWidget):
         self.btn_date.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.btn_date)
         self.calendar = QCalendarWidget()
+        for obj, text in (("qt_calendar_prevmonth", "前の月"), ("qt_calendar_nextmonth", "次の月")):
+            if (nav := self.calendar.findChild(QToolButton, obj)) is not None:
+                name_icon(nav, text)
         self.calendar.setGridVisible(False)
         self.calendar.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
         self.calendar.setMaximumDate(QDate.currentDate())
@@ -844,6 +897,9 @@ class MediaView(QWidget):
         self.grid.near_end.connect(self.load_more)
         self.grid.selectionModel().selectionChanged.connect(self._update_selection)
         self.grid.doubleClicked.connect(self._on_double)
+        self.grid.open_requested.connect(lambda i: self.preview_requested.emit(i.data(Qt.ItemDataRole.UserRole)))
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save,
+                  context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._context_menu)
         self.btn_all.clicked.connect(self.grid.selectAll)

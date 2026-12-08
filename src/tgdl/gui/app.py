@@ -399,7 +399,7 @@ def _palette() -> QPalette:
     pal.setColor(role.ButtonText, QColor(T.TEXT))
     pal.setColor(role.Highlight, QColor(T.ACCENT))
     pal.setColor(role.HighlightedText, QColor(T.ON_ACCENT))
-    pal.setColor(role.PlaceholderText, QColor(T.FAINT))
+    pal.setColor(role.PlaceholderText, QColor(T.MUTED))
     pal.setColor(role.ToolTipBase, QColor(T.RAISED))
     pal.setColor(role.ToolTipText, QColor(T.TEXT))
     pal.setColor(role.Link, QColor(T.ACCENT))

@@ -33,3 +33,6 @@ Desktop.ini
 .DS_Store
 .coverage
 htmlcov/
+
+# デザイン診断の記録（手元用）
+.unslop-anything/

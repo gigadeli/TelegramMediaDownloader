@@ -26,7 +26,15 @@ def button(text: str, variant: str | None = None) -> QPushButton:
     if variant:
         b.setProperty("variant", variant)
     b.setCursor(Qt.CursorShape.PointingHandCursor)
+    # クリックではフォーカスを移さない（フォーカス枠は Tab で来たときだけ出す。Windows の作法に合わせる）
+    b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
     return b
+
+
+def name_icon(b: QWidget, text: str) -> None:
+    """アイコンだけのボタンに名前を付ける。ツールチップと、読み上げソフトに渡す名前の両方に入れる。"""
+    b.setToolTip(text)
+    b.setAccessibleName(text)
 
 
 CHIP_PAD_X = 10
@@ -121,6 +129,9 @@ def paint_mark(p: QPainter, r: QRectF) -> None:
 class Toast(QLabel):
     """画面下に短く出るお知らせ。"""
 
+    # 画面下の操作バー（高さ 64px の選択バー）に重ならないよう、その上に出す
+    BOTTOM_GAP = 64 + 16
+
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setWordWrap(True)
@@ -135,7 +146,7 @@ class Toast(QLabel):
         self.setText(text)
         self.adjustSize()
         par = self.parentWidget()
-        self.move((par.width() - self.width()) // 2, par.height() - self.height() - 28)
+        self.move((par.width() - self.width()) // 2, par.height() - self.height() - self.BOTTOM_GAP)
         self.raise_()
         self.show()
         self._timer.start(ms)

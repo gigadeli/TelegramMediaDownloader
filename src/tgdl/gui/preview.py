@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QPainter, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from ..media import format_size
 from . import icons
 from . import theme as T
 from .media_view import reveal
 from .models import KIND_LABEL, MediaItem, fmt_duration
-from .widgets import button, label, spawn
+from .widgets import button, label, name_icon, spawn
 
 
 class _Canvas(QWidget):
@@ -71,7 +71,7 @@ class Preview(QWidget):
         top.addLayout(col, 1)
         close = QToolButton()
         close.setIcon(icons.icon("close", T.TEXT, 22))
-        close.setToolTip("閉じる（Esc）")
+        name_icon(close, "閉じる（Esc）")
         close.clicked.connect(self.close_preview)
         top.addWidget(close, alignment=Qt.AlignmentFlag.AlignTop)
         v.addLayout(top)
@@ -79,9 +79,11 @@ class Preview(QWidget):
         mid = QHBoxLayout()
         self.prev = QToolButton()
         self.prev.setIcon(icons.icon("chevron_left", T.TEXT, 28))
+        name_icon(self.prev, "前へ（←）")
         self.prev.clicked.connect(lambda: self.step.emit(-1))
         self.next = QToolButton()
         self.next.setIcon(icons.icon("chevron_right", T.TEXT, 28))
+        name_icon(self.next, "次へ（→）")
         self.next.clicked.connect(lambda: self.step.emit(1))
         self.canvas = _Canvas()
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -106,6 +108,9 @@ class Preview(QWidget):
         self.hide()
 
     def show_item(self, item: MediaItem) -> None:
+        if not self.isVisible():
+            # 閉じたときに元の場所（一覧の今の位置など）へキーボードを戻す
+            self._return_focus = QApplication.focusWidget()
         self.item = item
         self.setGeometry(self.parentWidget().rect())
         bits = [KIND_LABEL.get(item.kind, item.kind), format_size(item.size)]
@@ -131,6 +136,7 @@ class Preview(QWidget):
         self.canvas.update()
         self.show()
         self.raise_()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
         self.setFocus()
 
     def refresh_saved(self) -> None:
@@ -158,10 +164,20 @@ class Preview(QWidget):
             self._task.cancel()
         self.item = None
         self.hide()
+        back = getattr(self, "_return_focus", None)
+        self._return_focus = None
+        try:
+            if back is not None and back.isVisible():
+                back.setFocus(Qt.FocusReason.OtherFocusReason)
+        except RuntimeError:  # 戻す先がもう消えている
+            pass
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
             self.close_preview()
+        elif e.key() == Qt.Key.Key_S and e.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            if self.item:
+                self.save_requested.emit(self.item)
         elif e.key() in (Qt.Key.Key_Left, Qt.Key.Key_A):
             self.step.emit(-1)
         elif e.key() in (Qt.Key.Key_Right, Qt.Key.Key_D):
