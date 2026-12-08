@@ -233,6 +233,14 @@ class MainWindow(QMainWindow):
     def enqueue(self, chat: ChatItem | None, items: list[MediaItem], force: bool = False) -> None:
         if chat is None or not items:
             return
+        # もう保存中・待機中のものは飛ばす（同じ投稿を 2 回同時に保存すると、前のほうが止められなくなり、
+        # ファイルも「○○ (2)」と 2 つできてしまう）
+        busy = [it for it in items if (row := self.queue.row((chat.id, it.msg_id))) is not None and row.active]
+        if busy:
+            items = [it for it in items if it not in busy]
+            self.toast.show_text(f"{len(busy)} 件はすでに保存中・待機中のため飛ばしました。")
+        if not items:
+            return
         rows = []
         for it in items:
             rows.append(self.queue.add((chat.id, it.msg_id), it, chat))

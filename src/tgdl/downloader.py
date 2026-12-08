@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,8 +33,18 @@ LOCK_DELAYS = (0.1, 0.25, 0.5, 1, 1, 2, 2, 3, 5)
 
 
 def is_locked(e: BaseException) -> bool:
-    """ほかのソフトがファイルを使用中のときのエラーか。"""
-    return isinstance(e, OSError) and getattr(e, "winerror", None) in LOCK_WINERRORS
+    """ほかのソフトがファイルを使用中のときのエラーか。
+
+    os.replace や unlink は Windows のエラー番号（winerror）が付くので、それで分かる。
+    open() は C ランタイムを通るため「使用中」でも winerror が付かず、ただのアクセス拒否（errno 13）になる。
+    Windows ではこれも使用中の見込みが高いので、待ってやり直す対象にする（本当に権限がないときは、待ったあとで失敗する）。
+    """
+    if not isinstance(e, OSError):
+        return False
+    winerror = getattr(e, "winerror", None)
+    if winerror is not None:
+        return winerror in LOCK_WINERRORS
+    return os.name == "nt" and isinstance(e, PermissionError) and e.errno == errno.EACCES
 
 
 LOCK_NOTE_AFTER = 1.5  # これ以上待つときだけ知らせる（ふつうは一瞬で空くので、毎回は知らせない）

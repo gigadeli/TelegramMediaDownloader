@@ -260,3 +260,54 @@ def test_demo_cancel_end_to_end(app, tmp_path):
     with loop:
         loop.run_until_complete(run())
     assert not errors, errors
+
+
+def test_saving_again_while_busy_is_skipped(app, tmp_path):
+    """保存中・待機中のものをもう一度保存しても、2 回目は始めない（前のほうを止められなくなるのを防ぐ）。"""
+    loop = qasync.QEventLoop(app, already_running=False)
+    asyncio.set_event_loop(loop)
+    errors: list[str] = []
+    starts: dict[int, int] = {}
+
+    class Counting(_DemoDownloader):
+        async def _one(self, msg):
+            starts[msg.id] = starts.get(msg.id, 0) + 1
+            return await super()._one(msg)
+
+    async def run():
+        core = DemoCore()
+        core.home = tmp_path
+        core.downloader = lambda reporter: Counting(reporter, core.download_sem, core.attempts)
+        win = MainWindow(core)
+        win.toast_error = errors.append
+        win.resize(1440, 900)
+        win.show()
+        await win.enter_workspace()
+        win.sidebar.select(-1001)
+        await asyncio.sleep(2.0)
+        ok = [i for i in win.media.model.items if not _DemoDownloader.fails_first(i.msg_id)]
+        busy, fresh = ok[0], ok[1]
+        win.enqueue(win.media.chat, [busy])
+        await asyncio.sleep(0.4)
+        first = win.queue.row(busy.key)
+        assert first.state == "running"
+        win.enqueue(win.media.chat, [busy, fresh])  # 保存中のものと、まだのものを一緒に
+        await asyncio.sleep(0.3)
+        assert win.queue.row(busy.key) is first  # 行は置き換わらない
+        assert win.queue.row(fresh.key) is not None  # まだのものは始まる
+        win.queue.cancel_all()  # 「残りを中止」で両方止まる
+        await asyncio.sleep(0.4)
+        assert first.state == "cancelled" and win.queue.row(fresh.key).state == "cancelled"
+        await asyncio.sleep(2.5)
+        assert first.state == "cancelled"  # あとから「完了」に書き換わらない
+        assert starts[busy.msg_id] == 1
+        win.enqueue(win.media.chat, [busy])  # 終わったもの（中止）はもう一度保存できる
+        await asyncio.sleep(0.4)
+        assert win.queue.row(busy.key) is not first
+        win.queue.cancel_all()
+        await asyncio.sleep(0.3)
+        win.close()
+
+    with loop:
+        loop.run_until_complete(run())
+    assert not errors, errors
