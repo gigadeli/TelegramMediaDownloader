@@ -49,9 +49,16 @@ class SettingsDialog(QDialog):
         row.setSpacing(8)
         row.addWidget(self.root, 1)
         row.addWidget(pick)
+        self.root_error = label("", "error", wrap=True)
+        self.root_error.hide()
+        self.root.textChanged.connect(self.root_error.hide)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(6)
+        col.addLayout(row)
+        col.addWidget(self.root_error)
         holder = QWidget()
-        holder.setLayout(row)
-        row.setContentsMargins(0, 0, 0, 0)
+        holder.setLayout(col)
         form.addRow(label("保存先", "muted"), holder)
 
         self.template = QLineEdit(cfg.template)
@@ -78,7 +85,7 @@ class SettingsDialog(QDialog):
         par.setContentsMargins(0, 0, 0, 0)
         par.setSpacing(12)
         par.addWidget(self.parallel)
-        par.addWidget(label("10MB 以上のファイルを分けて同時に取ります。1 で分けません。", "faint"), 1)
+        par.addWidget(label("10MB 以上のファイルを分けて同時に取ります。1 で分けません。", "faint", wrap=True), 1)
         holder3 = QWidget()
         holder3.setLayout(par)
         form.addRow(label("大きなファイルの分割数", "muted"), holder3)
@@ -118,6 +125,14 @@ class SettingsDialog(QDialog):
         except TemplateError as e:
             self.error.setText(str(e))
             self.error.show()
+            return
+        self.error.hide()
+        try:
+            config_mod.check_root(self.root.text())
+        except config_mod.ConfigError as e:
+            self.root_error.setText(str(e))
+            self.root_error.show()
+            self.root.setFocus()
             return
         config_mod.update(
             self.config_path,

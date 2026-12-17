@@ -504,6 +504,13 @@ class QueuePanel(QWidget):
         for r in list(self.rows.values()):
             r.cancel()
 
+    def reset(self) -> None:
+        """すべての行を消す（ログアウトしたとき）。"""
+        for row in self.rows.values():
+            row.deleteLater()
+        self.rows, self.batch = {}, []
+        self._update_summary()
+
     def clear_finished(self) -> None:
         for key, row in list(self.rows.items()):
             if row.state in ("done", "skipped"):
@@ -554,9 +561,11 @@ class QueuePanel(QWidget):
         self.summary.setText(f"残り {active} 件" if active else "")
 
         batch = [self.rows[k] for k in self.batch if k in self.rows]
-        self.overall_box.setVisible(bool(batch))
-        self.overall.set_rows(batch)
         retry = len(self.retryable_rows)
+        # 再取得は今回の分に限らないので、進み具合を出さないときも枠は残す
+        self.overall_box.setVisible(bool(batch) or retry > 0)
+        self.overall.setVisible(bool(batch))
+        self.overall.set_rows(batch)
         self.btn_retry.setText(f"{retry} 件を再取得")
         self.btn_retry.setVisible(retry > 0)
         self.btn_stop.setVisible(active > 0)

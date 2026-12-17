@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPalette, QPixmap, QPainter, QShortcut
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QSplitter, QStackedWidget, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QMessageBox, QSplitter, QStackedWidget, QWidget
 
 from ..downloader import Result
 from ..config import ConfigError
@@ -91,6 +91,8 @@ class MainWindow(QMainWindow):
         self.state = GuiState(core.home / "gui.json")
         self.chats: list[ChatItem] = []
         self.me: ChatItem | None = None
+        self._session = 0                          # ログインし直すたびに増やす（前の利用者の読み込みを捨てる）
+        self._saving: set[asyncio.Task] = set()    # 保存の処理（ログアウトの前に終わるのを待つ）
         self.setWindowTitle("tgdl")
         self.setMinimumSize(1080, 680)
         geo = self.state.get("geometry")
@@ -104,6 +106,7 @@ class MainWindow(QMainWindow):
 
         self.setup = SetupView(core)
         self.setup.logged_in.connect(lambda: spawn(self.enter_workspace(), self.toast_error))
+        self.setup.reconnect.connect(lambda: spawn(self.boot(), self.toast_error))
 
         self.workspace = QWidget()
         self.workspace.setObjectName("Root")
@@ -173,9 +176,9 @@ class MainWindow(QMainWindow):
             self._show_setup(need_api=True)
             self.setup._fail(str(e))
             return
-        except (OSError, ConnectionError) as e:
-            self._show_setup(need_api=False)
-            self.setup._fail(f"Telegram に接続できません。ネットワークを確認してください。（{e}）")
+        except OSError as e:
+            self.stack.setCurrentWidget(self.setup)
+            self.setup.show_offline(e)
             return
         if authorized:
             await self.enter_workspace()
@@ -188,11 +191,16 @@ class MainWindow(QMainWindow):
 
     async def enter_workspace(self) -> None:
         self.stack.setCurrentWidget(self.workspace)
+        self.workspace.setFocus()  # ログイン画面から移ったフォーカスが、関係のないボタンに残らないように
         self.sidebar.set_loading("チャットを読み込んでいます…")
-        self.me = await self.core.me()
-        self.sidebar.set_me(self.me)
-        self.chats = await self.core.chats()
-        favs = set(self.state.get("favorites", []))
+        session = self._session
+        me = await self.core.me()
+        chats = await self.core.chats()
+        if session != self._session:  # 読み込んでいる間にログアウトした
+            return
+        self.me, self.chats = me, chats
+        self.sidebar.set_me(me)
+        favs = set(self.state.get(self._fav_key, []))
         for c in self.chats:
             c.favorite = c.id in favs
         self.sidebar.set_chats(self.chats)
@@ -200,6 +208,10 @@ class MainWindow(QMainWindow):
         if last:
             self.sidebar.select(last)
         spawn(self._load_avatars())
+
+    @property
+    def _fav_key(self) -> str:
+        return "favorites" + self.core.account_key
 
     async def _load_avatars(self) -> None:
         async def one(chat: ChatItem):
@@ -218,7 +230,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_favorite(self, chat: ChatItem) -> None:
         chat.favorite = not chat.favorite
-        self.state.set("favorites", [c.id for c in self.chats if c.favorite])
+        self.state.set(self._fav_key, [c.id for c in self.chats if c.favorite])
         self.sidebar._refilter_keep()
 
     def _preview_step(self, delta: int) -> None:
@@ -245,7 +257,9 @@ class MainWindow(QMainWindow):
         for it in items:
             rows.append(self.queue.add((chat.id, it.msg_id), it, chat))
             self.media.set_dl_state(it.key, "waiting")
-        spawn(self._download(chat, items, rows, force), self.toast_error)
+        task = spawn(self._download(chat, items, rows, force), self.toast_error)
+        self._saving.add(task)
+        task.add_done_callback(self._saving.discard)
 
     def _retry(self, rows) -> None:
         """失敗・中止した行をもう一度保存する。チャットごとにまとめて渡す。"""
@@ -303,7 +317,7 @@ class MainWindow(QMainWindow):
 
         def done(code: int) -> None:
             if code == SettingsDialog.LOGOUT:
-                spawn(self._logout(), self.toast_error)
+                self._ask_logout()
             elif code:
                 self.core.reload_config()
                 self.toast.show_text("設定を保存しました。")
@@ -311,13 +325,53 @@ class MainWindow(QMainWindow):
         dlg.finished.connect(done)
         dlg.open()
 
+    def _ask_logout(self) -> None:
+        """保存が残っていれば、中止してよいか確かめてからログアウトする。"""
+        n = self.queue.active_count
+        if not n:
+            spawn(self._logout(), self.toast_error)
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("ログアウト")
+        box.setText(f"{n} 件を保存しています。ログアウトすると中止します。")
+        yes = box.addButton("中止してログアウト", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
+        apply_dark_titlebar(box)
+        yes.clicked.connect(lambda: spawn(self._logout(), self.toast_error))
+        box.finished.connect(box.deleteLater)
+        box.open()
+
     async def _logout(self) -> None:
-        await self.core.log_out()
-        self.chats = []
-        self.sidebar.set_chats([])
+        self.preview.close_preview()
+        self.stack.setCurrentWidget(self.splash)  # 処理中に新しく保存などをされないように
+        self.queue.cancel_all()
+        if self._saving:
+            await asyncio.gather(*self._saving, return_exceptions=True)
+        try:
+            await self.core.log_out()
+        except Exception as e:
+            self.stack.setCurrentWidget(self.workspace)
+            if not isinstance(e, OSError):
+                raise
+            self.toast_error("Telegram に接続できないため、ログアウトできませんでした。")
+            return
+        self._reset_workspace()
+        await self.boot()
+        if self.stack.currentWidget() is self.workspace:
+            self.toast_error("ログアウトできませんでした。もう一度試してください。")
+
+    def _reset_workspace(self) -> None:
+        """前の利用者の内容を画面から消す。保存したファイルと履歴は残す。"""
+        self._session += 1
+        self.me, self.chats = None, []
         self.state.set("last_chat", None)
-        await self.core.connect()
-        self._show_setup(need_api=False)
+        self.sidebar.reset()
+        self.media.reset()
+        self.queue.reset()
+        self.setup.reset()
+        self.toast.hide()
 
     def toast_error(self, text: str) -> None:
         self.toast.show_text(text, 6000)

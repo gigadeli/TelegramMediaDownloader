@@ -6,7 +6,7 @@ import asyncio
 import traceback
 from typing import Awaitable, Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QToolButton, QWidget
 
@@ -35,6 +35,46 @@ def name_icon(b: QWidget, text: str) -> None:
     """アイコンだけのボタンに名前を付ける。ツールチップと、読み上げソフトに渡す名前の両方に入れる。"""
     b.setToolTip(text)
     b.setAccessibleName(text)
+
+
+class ElidedLabel(QLabel):
+    """幅が足りないと「…」で省略し、全文はツールチップで読めるラベル（改行ごとに省略する）。"""
+
+    def __init__(self, text: str = "", role: str | None = None):
+        super().__init__()
+        self._full = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        if role:
+            self.setProperty("role", role)
+        self.setText(text)
+
+    def text(self) -> str:
+        return self._full
+
+    def setText(self, text: str) -> None:
+        self._full = text
+        self.setAccessibleName(text)
+        self._elide()
+        self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        lines = self._full.split("\n")
+        return QSize(max(fm.horizontalAdvance(s) for s in lines) + 4, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(60, super().minimumSizeHint().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._elide()
+
+    def _elide(self) -> None:
+        fm = self.fontMetrics()
+        shown = "\n".join(fm.elidedText(s, Qt.TextElideMode.ElideRight, self.width())
+                          for s in self._full.split("\n"))
+        super().setText(shown)
+        self.setToolTip(self._full if shown != self._full else "")
 
 
 CHIP_PAD_X = 10

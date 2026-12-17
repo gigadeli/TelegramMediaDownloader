@@ -70,6 +70,7 @@ def _image(seed: int, w: int, h: int) -> QPixmap:
 
 class DemoCore(QObject):
     toast = Signal(str)
+    account_key = ""
 
     def __init__(self):
         super().__init__()
@@ -77,6 +78,7 @@ class DemoCore(QObject):
         self.config_path = self.home / "config.toml"
         self.cfg = Config(api_id=1, api_hash="demo", root=self.home / "downloads", home=self.home)
         self.download_sem = asyncio.Semaphore(3)
+        self.logged_in = True
         self.attempts: dict[int, int] = {}  # 投稿番号 → 保存を試した回数（再取得の見本用）
 
     def has_api(self):
@@ -87,7 +89,19 @@ class DemoCore(QObject):
 
     async def connect(self):
         await asyncio.sleep(0.2)
-        return True
+        return self.logged_in
+
+    def api_values(self):
+        return "1", "demo"
+
+    def save_api(self, api_id, api_hash):
+        pass
+
+    async def send_code(self, phone):
+        pass
+
+    async def sign_in_code(self, code):
+        self.logged_in = True
 
     async def close(self):
         pass
@@ -167,7 +181,7 @@ class DemoCore(QObject):
         return chat
 
     async def log_out(self):
-        pass
+        self.logged_in = False
 
 
 class _DemoDownloader:

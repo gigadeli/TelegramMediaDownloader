@@ -45,11 +45,14 @@ from . import icons
 from . import theme as T
 from .core import Core
 from .models import FILTERS, KIND_LABEL, ChatItem, MediaItem, fmt_day, fmt_duration
-from .widgets import button, chip, label, name_icon, spawn
+from .widgets import ElidedLabel, button, chip, label, name_icon, spawn
 
 PAGE = 60
+ALBUM_MAX = 10  # 1 つのアルバムに入る最大件数
 HINT = ("クリックで選択。ドラッグや Shift+クリックでまとめて選べます。ダブルクリックで拡大。\n"
         "キーボードでは 矢印と Space で選択、Enter で拡大、Ctrl+S で保存。")
+START = ("チャットを選んでください",
+         "左の一覧から選ぶと、写真や動画がここに並びます。保存制限のあるチャットには鍵の印が付いています。")
 TILE_TARGET = 196   # 大きいタイル
 TILE_SMALL = 116    # 小さいタイル（サムネイルだけ）
 LIST_H = 66         # 一覧（1 行ずつ）
@@ -709,6 +712,18 @@ class MediaGrid(QListView):
             self._drag_to_row(row)
 
 
+def _drop_cut_album(items: list[MediaItem]) -> list[MediaItem]:
+    """ページの最後がアルバムの途中かもしれないときは、そのアルバムを次のページに回す。
+
+    途中で切れたまま並べると、「アルバムをすべて選択」で残りが漏れ、「2/4」の総数も違ってしまう。
+    """
+    gid = items[-1].grouped_id
+    if not gid:
+        return items
+    cut = next(i for i, it in enumerate(items) if it.grouped_id == gid)
+    return items[:cut] if 0 < cut and len(items) - cut <= ALBUM_MAX else items
+
+
 def _runs(rows: list[int]):
     """[1,2,3,7,8] → (1,3), (7,8)"""
     if not rows:
@@ -773,7 +788,7 @@ class MediaView(QWidget):
         # 見出し
         head = QHBoxLayout()
         head.setSpacing(12)
-        self.title = label("チャットを選んでください", "title")
+        self.title = ElidedLabel("チャットを選んでください", "title")
         self.lock = label("保存制限あり", "lockpill")
         self.lock.hide()
         self.count = label("", "muted")
@@ -821,6 +836,7 @@ class MediaView(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("本文を検索して Enter")
         self.search.setAccessibleName("本文を検索")
+        self.search.setToolTip("本文を検索（入力して Enter）")
         self.search.setMinimumWidth(120)
         self.search.setMaximumWidth(240)
         self.search.setClearButtonEnabled(True)
@@ -829,11 +845,10 @@ class MediaView(QWidget):
         bar.addSpacing(6)
 
         self.btn_date = QToolButton()
-        self.btn_date.setText("日付へ移動")
         self.btn_date.setIcon(icons.icon("calendar", T.MUTED, 16))
         self.btn_date.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_date.setProperty("chip", True)
-        self.btn_date.setStyleSheet("padding: 5px 10px;")
+        self.btn_date.setStyleSheet("padding: 5px 10px; border-radius: 14px;")
         self.btn_date.setCheckable(True)
         self.btn_date.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_date.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -850,6 +865,7 @@ class MediaView(QWidget):
         menu.addAction(wa)
         self.act_clear_date = QAction("日付の指定をやめる", menu)
         menu.addAction(self.act_clear_date)
+        self._update_date()
         self.btn_date.setMenu(menu)
         bar.addWidget(self.btn_date)
         v.addLayout(bar)
@@ -860,8 +876,7 @@ class MediaView(QWidget):
         self.grid = MediaGrid()
         self.grid.setModel(self.model)
         self.empty = _Empty()
-        self.empty.set("チャットを選んでください",
-                       "左の一覧から選ぶと、写真や動画がここに並びます。保存制限のあるチャットには鍵の印が付いています。")
+        self.empty.set(*START)
         self.stack.addWidget(self.empty)
         self.stack.addWidget(self.grid)
         v.addWidget(self.stack, 1)
@@ -875,9 +890,9 @@ class MediaView(QWidget):
         sh = QHBoxLayout(sel)
         sh.setContentsMargins(0, 0, 6, 0)
         sh.setSpacing(8)
-        self.sel_text = label(HINT, "muted")
-        self.sel_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # 狭いときは切れてよい
-        sh.addWidget(self.sel_text, 1)  # 空いた幅はこの文に回す（狭いときは右側が切れる）
+        self.sel_text = ElidedLabel(HINT, "muted")
+        self.sel_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sh.addWidget(self.sel_text, 1)  # 空いた幅はこの文に回す（狭いときは「…」で省略し、全文はツールチップに出す）
         self.btn_all = button("すべて選択", "ghost")
         self.btn_none = button("選択を解除", "ghost")
         self.btn_save = button("保存", "primary")
@@ -914,7 +929,6 @@ class MediaView(QWidget):
         style = Qt.ToolButtonStyle.ToolButtonIconOnly if compact else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         if self.btn_date.toolButtonStyle() != style:
             self.btn_date.setToolButtonStyle(style)
-            self.btn_date.setToolTip(self.btn_date.text() if compact else "")
 
     def set_view_mode(self, mode: str) -> None:
         self.grid.set_mode(mode)
@@ -930,19 +944,38 @@ class MediaView(QWidget):
         self.lock.setVisible(bool(chat.protected))
         self.reload()
 
-    def reload(self) -> None:
-        if self.chat is None:
-            return
+    def reset(self) -> None:
+        """ログアウトしたときに、前の利用者の内容と絞り込みを消す。"""
+        self.chat = None
+        self._drop_items()
+        self.kinds = self.until = self.search_text = None
+        self.kind_group.buttons()[0].setChecked(True)
+        self.search.clear()
+        self._update_date()
+        self.title.setText("チャットを選んでください")
+        self.lock.hide()
+        self.empty.set(*START)
+        self.stack.setCurrentWidget(self.empty)
+        self._update_selection()
+
+    def _drop_items(self) -> None:
+        """並べているものと、読み込みの途中のものを捨てる。"""
         self._gen += 1
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
         self.model.clear()
         self._offset_id = 0
-        self._has_more = True
+        self._has_more = False
         self._loading = False
         self.grid._anchor = None
         self.count.setText("")
+
+    def reload(self) -> None:
+        if self.chat is None:
+            return
+        self._drop_items()
+        self._has_more = True
         self.empty.set("読み込んでいます…")
         self.stack.setCurrentWidget(self.empty)
         self._update_selection()
@@ -973,10 +1006,13 @@ class MediaView(QWidget):
             return
         self._loading = False
         self._has_more = len(items) >= PAGE
+        if self._has_more:
+            items = _drop_cut_album(items)
         if items:
             self._offset_id = items[-1].msg_id
         self.model.append(items)
         self._update_count()
+        self._update_selection()
         if not self.model.items:
             self.empty.set("この条件に合うメディアはありません", "種類や日付の絞り込みを変えてみてください。")
             return
@@ -1018,16 +1054,28 @@ class MediaView(QWidget):
     def _on_date(self, qd: QDate) -> None:
         d = datetime.combine(qd.toPython(), dtime.min) + timedelta(days=1)
         self.until = d.astimezone()
-        self.btn_date.setText(f"{qd.month()}月{qd.day()}日 以前")
-        self.btn_date.setChecked(True)
+        self._update_date()
         self.btn_date.menu().hide()
         self.reload()
 
     def _clear_date(self) -> None:
         self.until = None
-        self.btn_date.setText("日付へ移動")
-        self.btn_date.setChecked(False)
+        self._update_date()
         self.reload()
+
+    def _update_date(self) -> None:
+        """日付ボタンの見た目と名前を、今の条件に合わせる（狭いときはアイコンだけなのでツールチップにも出す）。"""
+        if self.until is None:
+            text, tip = "日付へ移動", "日付へ移動"
+        else:
+            d = self.until - timedelta(days=1)  # until は指定した日の翌日 0 時
+            text = f"{d.year}年{d.month}月{d.day}日以前"
+            tip = f"{text}を表示中（この日を含む）。クリックで変更・解除"
+        self.btn_date.setText(text)
+        name_icon(self.btn_date, tip)
+        self.btn_date.setChecked(self.until is not None)
+        self.act_clear_date.setText("日付の指定をやめる" if self.until is None else f"「{text}」の指定をやめる")
+        self.act_clear_date.setEnabled(self.until is not None)
 
     # ---------------------------------------------------------- 選択・保存
 
@@ -1042,7 +1090,10 @@ class MediaView(QWidget):
             self.btn_save.setText("保存")
         self.btn_save.setEnabled(bool(items))
         self.btn_none.setVisible(bool(items))
-        self.btn_all.setVisible(bool(self.model.items))
+        n = len(self.model.items)
+        # 続きがあるときは「すべて」と言わず、どこまで選ばれるかを書く
+        self.btn_all.setText(f"読み込み済みの {n} 件を選択" if self._has_more else "すべて選択")
+        self.btn_all.setVisible(n > 0)
 
     def _save(self) -> None:
         items = self.grid.selected_items()
@@ -1065,11 +1116,16 @@ class MediaView(QWidget):
         m.addAction("これだけ保存", lambda: self.save_requested.emit(self.chat, [item]))
         m.addSeparator()
         day = item.date.date()
-        m.addAction(f"{fmt_day(item.date)}の投稿をすべて選択", lambda: self._select_day(day))
+        loaded = "（読み込み済みの分）" if self._has_more else ""
+        last_day = self.model.items[-1].date.date()
+        m.addAction(f"{fmt_day(item.date)}の投稿をすべて選択{loaded if day == last_day else ''}",
+                    lambda: self._select_day(day))
         if item.grouped_id:
-            m.addAction("アルバムをすべて選択", lambda: self._select_album(item.grouped_id))
+            # 種類や本文で絞り込んでいると、アルバムの一部しか並んでいないことがある
+            m.addAction("アルバムを選択（絞り込みに合う分）" if self.kinds or self.search_text else "アルバムをすべて選択",
+                        lambda: self._select_album(item.grouped_id))
         m.addAction("ここから上をすべて選択", lambda: self.grid.select_rows(range(0, idx.row() + 1)))
-        m.addAction("ここから下をすべて選択", lambda: self.grid.select_rows(range(idx.row(), len(self.model.items))))
+        m.addAction(f"ここから下をすべて選択{loaded}", lambda: self.grid.select_rows(range(idx.row(), len(self.model.items))))
         if item.saved_path:
             m.addSeparator()
             m.addAction("保存したファイルの場所を開く", lambda: reveal(item.saved_path))

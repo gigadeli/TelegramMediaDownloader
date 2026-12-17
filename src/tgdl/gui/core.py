@@ -13,7 +13,7 @@ from telethon.tl import types as tl
 
 from .. import config as config_mod
 from ..browser import ChatInfo, iter_media, list_chats
-from ..config import Config
+from ..config import Config, ConfigError
 from ..downloader import Downloader, Result
 from ..media import media_info
 from ..store import Store
@@ -26,6 +26,9 @@ FULL_PREVIEW_MAX = 40 * 1024 * 1024
 
 class LoginError(Exception):
     pass
+
+
+API_INVALID = "api_id か api_hash が正しくありません。my.telegram.org の値と同じか確かめてください。"
 
 
 class PasswordNeeded(Exception):
@@ -93,6 +96,8 @@ class Core(QObject):
         self.cfg: Config | None = None
         self.client = None
         self.store: Store | None = None
+        self._client_api: tuple[int, str] | None = None  # 今の client を作ったときの API 情報
+        self._account_home: Path | None = None           # 履歴とサムネイルの置き場所（アカウントごと）
         self._phone: str | None = None
         self._thumb_sem = asyncio.Semaphore(4)
         self._avatar_sem = asyncio.Semaphore(3)
@@ -106,13 +111,18 @@ class Core(QObject):
 
     @property
     def cache_dir(self) -> Path:
-        d = self.home / "cache"
+        d = (self._account_home or self.home) / "cache"
         d.mkdir(parents=True, exist_ok=True)
         return d
 
     def has_api(self) -> bool:
         tg = config_mod.read_raw(self.config_path).get("telegram", {})
         return isinstance(tg.get("api_id"), int) and tg.get("api_id", 0) > 0 and bool(tg.get("api_hash"))
+
+    def api_values(self) -> tuple[str, str]:
+        """設定済みの api_id と api_hash（入力し直すときの初期値）。"""
+        tg = config_mod.read_raw(self.config_path).get("telegram", {})
+        return str(tg.get("api_id") or ""), str(tg.get("api_hash") or "")
 
     def save_api(self, api_id: int, api_hash: str) -> None:
         if not self.config_path.exists():
@@ -127,13 +137,34 @@ class Core(QObject):
     async def connect(self) -> bool:
         """接続してログイン済みかを返す。"""
         cfg = self.reload_config()
+        api = (cfg.api_id, cfg.api_hash)
+        if self.client is not None and self._client_api != api:  # API 情報が変わったら作り直す
+            old, self.client = self.client, None
+            await old.disconnect()
         if self.client is None:
             self.client = make_client(cfg)
-        if not self.client.is_connected():
-            await self.client.connect()
-        if self.store is None:
-            self.store = Store(cfg.db_path)
-        return await self.client.is_user_authorized()
+            self._client_api = api
+        try:
+            if not self.client.is_connected():
+                await self.client.connect()
+            return await self.client.is_user_authorized()
+        except errors.ApiIdInvalidError:
+            raise ConfigError(API_INVALID)
+
+    def open_account(self, account_id: int) -> None:
+        """履歴とサムネイルの置き場所を、ログイン中のアカウントのものにする。"""
+        home = config_mod.account_home(self.home, account_id)
+        if self.store is not None and home == self._account_home:
+            return
+        if self.store is not None:
+            self.store.close()
+        self._account_home = home
+        self.store = Store(home / self.cfg.db_path.name)
+
+    @property
+    def account_key(self) -> str:
+        """画面の設定をアカウントごとに分けるための印。最初に使ったアカウントは空。"""
+        return "" if self._account_home in (None, self.home) else f":{self._account_home.name}"
 
     async def close(self) -> None:
         if self.client is not None:
@@ -149,6 +180,8 @@ class Core(QObject):
             await self.client.send_code_request(phone)
         except errors.PhoneNumberInvalidError:
             raise LoginError("電話番号が正しくありません。国番号から入力してください（例: +819012345678）。")
+        except errors.ApiIdInvalidError:
+            raise LoginError(API_INVALID)
         except errors.FloodWaitError as e:
             raise LoginError(f"試行回数が多すぎます。{e.seconds} 秒後にもう一度試してください。")
         self._phone = phone
@@ -172,11 +205,16 @@ class Core(QObject):
     async def log_out(self) -> None:
         await self.client.log_out()
         self.client = None
+        self._phone = None
+        if self.store is not None:
+            self.store.close()
+        self.store = self._account_home = None
 
     # ---------------------------------------------------------- アカウント・チャット
 
     async def me(self) -> ChatItem:
         me = await self.client.get_me()
+        self.open_account(me.id)
         item = ChatItem(id=me.id, title=utils.get_display_name(me) or "自分", kind="user", protected=None,
                         username=me.username, entity=me)
         item.avatar = await self.avatar(item)

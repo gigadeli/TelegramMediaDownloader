@@ -333,6 +333,18 @@ class Sidebar(QWidget):
         n = sum(1 for c in chats if c.protected)
         self.status.setText(f"{len(chats)} 件のチャット。保存制限ありは {n} 件")
 
+    def reset(self) -> None:
+        """ログアウトしたときに、前の利用者のものを消す。"""
+        self.search.clear()
+        first = self.mode_group.buttons()[0]
+        first.setChecked(True)
+        self.model.mode = first.property("mode")
+        self.set_chats([])
+        self.status.setText("")
+        self._me = None
+        self.account_name.setText("")
+        self.account_avatar.update()
+
     def set_loading(self, text: str) -> None:
         self.status.setText(text)
 

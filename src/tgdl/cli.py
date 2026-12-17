@@ -20,6 +20,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 from rich.table import Table
+from typer.core import TyperCommand
 
 from . import config as config_mod
 from .browser import ChatInfo, ChatNotFoundError, iter_media, list_chats, resolve_chat
@@ -50,6 +51,16 @@ def _root(
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="設定ファイルの場所（既定: %APPDATA%\\tgdl\\config.toml）"),
 ) -> None:
     _state["config"] = config
+
+
+class ChatCommand(TyperCommand):
+    """チャットの ID（-1001234567890 のような負の数）を、オプションと間違えずに受け取る。"""
+
+    def parse_args(self, ctx, args):
+        # 負の数があるときだけ緩める（ふだんは打ち間違えたオプションをきちんと知らせる）
+        if any(re.fullmatch(r"-\d+", a) for a in args):
+            ctx.ignore_unknown_options = True
+        return super().parse_args(ctx, args)
 
 
 # ---------------------------------------------------------------- 共通処理
@@ -173,7 +184,9 @@ async def _download(client, cfg: Config, chat: ChatInfo, messages: list, *, kind
         console=console,
         transient=True,
     )
-    with Store(cfg.db_path) as store, progress:
+    me = await client.get_me(input_peer=True)
+    home = config_mod.account_home(cfg.home, me.user_id)
+    with Store(home / cfg.db_path.name) as store, progress:
         dl = Downloader(client, store, cfg, reporter=RichReporter(progress), root=root, force=force)
         return await dl.download(chat, messages, kinds)
 
@@ -264,7 +277,7 @@ def chats(
     _run(main)
 
 
-@app.command("list")
+@app.command("list", cls=ChatCommand)
 def list_cmd(
     chat: str = typer.Argument(..., help="チャットの ID・@ユーザー名・名前"),
     limit: int = typer.Option(30, "--limit", "-n", help="表示する件数"),
@@ -319,7 +332,7 @@ def list_cmd(
     _run(main)
 
 
-@app.command()
+@app.command(cls=ChatCommand)
 def get(
     target: str = typer.Argument(..., help="チャット（ID・@ユーザー名・名前）またはメッセージのリンク"),
     ids: list[str] = typer.Argument(None, help="投稿番号（55 / 55,56 / 50-60）。リンクを指定したときは追加のリンク"),
@@ -359,7 +372,7 @@ def get(
     _run(main)
 
 
-@app.command()
+@app.command(cls=ChatCommand)
 def dump(
     chat: str = typer.Argument(..., help="チャットの ID・@ユーザー名・名前"),
     types: Optional[str] = typer.Option(None, "--type", "-t", help="種類（カンマ区切り。既定は設定の types）"),

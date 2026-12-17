@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from importlib import resources
@@ -16,6 +18,7 @@ from .media import ALL_KINDS
 from .naming import TemplateError, validate_template
 
 DEFAULT_TEMPLATE = "{chat_title}_{chat_id}/{date:%Y%m%d_%H%M%S}_{msg_id}_{filename}"
+DEFAULT_ROOT = "~/Downloads/tgdl"
 DEFAULT_TYPES = ("photo", "video", "document", "audio", "voice", "animation")
 
 
@@ -55,6 +58,41 @@ class Config:
     @property
     def db_path(self) -> Path:
         return self.home / "history.sqlite3"
+
+
+def account_home(home: Path, account_id: int) -> Path:
+    """履歴とサムネイルの置き場所をアカウントごとに分ける。
+
+    個人チャットの投稿番号はアカウントごとに振られるので、共有すると別の投稿を「保存済み」と取り違える。
+    最初に使ったアカウントは、これまでどおりアプリフォルダの直下を使う（既存の履歴を引き継ぐ）。
+    """
+    mark = home / "account.json"
+    try:
+        first = json.loads(mark.read_text(encoding="utf-8"))["first"]
+    except (OSError, ValueError, KeyError, TypeError):
+        first = account_id
+        home.mkdir(parents=True, exist_ok=True)
+        mark.write_text(json.dumps({"first": first}), encoding="utf-8")
+    return home if first == account_id else home / "accounts" / str(account_id)
+
+
+def check_root(text: str) -> Path:
+    """画面で入力された保存先を確かめる。使えなければ ConfigError（無いフォルダは作る）。"""
+    text = text.strip()
+    if not text:
+        raise ConfigError("保存先を入力してください。「選ぶ」からフォルダを選べます。")
+    root = Path(os.path.expandvars(text)).expanduser()
+    if not root.is_absolute():
+        raise ConfigError("保存先はドライブ名から入力してください（例: D:\\Telegram）。")
+    if root.exists() and not root.is_dir():
+        raise ConfigError("保存先と同じ名前のファイルがあります。別のフォルダを指定してください。")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=root):
+            pass
+    except OSError as e:
+        raise ConfigError(f"この保存先には書き込めません。別のフォルダを指定してください。（{e.strerror or e}）") from e
+    return root
 
 
 def write_example(path: Path) -> bool:
@@ -114,8 +152,9 @@ def load(path: Path | None = None) -> Config:
             "https://my.telegram.org で取得して [telegram] に書いてください。"
         )
 
-    root_raw = dl.get("root", "~/Downloads/tgdl")
-    root = Path(os.path.expandvars(str(root_raw))).expanduser()
+    # 空欄のままだと設定フォルダ自身が保存先になってしまうので、既定の場所に戻す
+    root_raw = str(dl.get("root", "")).strip() or DEFAULT_ROOT
+    root = Path(os.path.expandvars(root_raw)).expanduser()
     if not root.is_absolute():
         root = (path.parent / root).resolve()
 
