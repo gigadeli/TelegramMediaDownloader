@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLineEdit, QStackedWidget, QVBoxLayout, QWidget
 
 from ..config import ConfigError
+from ..downloader import is_locked
 from .core import Core, LoginError, PasswordNeeded
 from .widgets import Mark, button, label, spawn
 
 API_URL = "https://my.telegram.org"
 OFFLINE = "Telegram に接続できません。インターネットにつながっているか確かめてから、もう一度試してください。"
+LOCKED = "ログイン情報などのファイルが使用中です。tgdl をほかにも開いていれば閉じてから、もう一度試してください。"
+FAILED = "始める途中で問題が起きました。もう一度試しても直らないときは、tgdl を開き直してください。"
 
 
 def _field(placeholder: str, *, password: bool = False) -> QLineEdit:
@@ -31,8 +36,9 @@ class _Page(QWidget):
         self.lay.setSpacing(10)
         if step:
             self.lay.addWidget(label(step, "faint"))
-        self.lay.addWidget(label(heading, "heading"))
-        b = label(body, "muted", wrap=True)
+        self.heading = label(heading, "heading")
+        self.lay.addWidget(self.heading)
+        b = self.body = label(body, "muted", wrap=True)
         b.setOpenExternalLinks(True)
         b.setTextFormat(Qt.TextFormat.RichText)
         self.lay.addWidget(b)
@@ -121,6 +127,9 @@ class SetupView(QWidget):
         p.lay.addWidget(self.password)
         p.lay.addSpacing(8)
         p.lay.addWidget(self.btn_password)
+        back = button("電話番号からやり直す", "ghost")
+        back.clicked.connect(lambda: self._go(self.page_phone))
+        p.lay.addWidget(back, alignment=Qt.AlignmentFlag.AlignLeft)
         self.page_password = p
 
         # 接続できないとき
@@ -170,6 +179,16 @@ class SetupView(QWidget):
         self.show_hash.setChecked(False)
 
     def show_offline(self, e: Exception) -> None:
+        """始められなかった理由と、やり直すボタンを出す。"""
+        if isinstance(e, sqlite3.OperationalError) or is_locked(e):
+            heading, body, retry = "ファイルを開けませんでした", LOCKED, "もう一度試す"
+        elif isinstance(e, OSError):
+            heading, body, retry = "接続できませんでした", OFFLINE, "再接続"
+        else:
+            heading, body, retry = "始められませんでした", FAILED, "もう一度試す"
+        self.page_offline.heading.setText(heading)
+        self.page_offline.body.setText(body)
+        self.btn_reconnect.setText(retry)
         self._go(self.page_offline)
         self.btn_reconnect.setFocus()
         if str(e):
@@ -207,7 +226,12 @@ class SetupView(QWidget):
     def _submit_api(self) -> None:
         if not self.api_id.text() or not self.api_hash.text().strip():
             return self._fail("api_id と api_hash の両方を入力してください。")
-        self.core.save_api(int(self.api_id.text()), self.api_hash.text().strip())
+        try:
+            self.core.save_api(int(self.api_id.text()), self.api_hash.text().strip())
+        except ConfigError as e:
+            return self._fail(f"{e}\n\nこのファイルを直すか、別の名前に変えてから「次へ」を押してください。")
+        except OSError as e:
+            return self._fail(f"設定を保存できませんでした。もう一度試してください。（{e.strerror or e}）")
         spawn(self._connect_then_phone(), self._fail)
 
     async def _connect_then_phone(self):

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
@@ -176,10 +177,8 @@ class MainWindow(QMainWindow):
             self._show_setup(need_api=True)
             self.setup._fail(str(e))
             return
-        except OSError as e:
-            self.stack.setCurrentWidget(self.setup)
-            self.setup.show_offline(e)
-            return
+        except Exception as e:  # ロゴの画面のまま止まらないように、どんな失敗でも理由とやり直すボタンを出す
+            return self._show_failure(e)
         if authorized:
             await self.enter_workspace()
         else:
@@ -189,13 +188,24 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.setup)
         self.setup.start(need_api)
 
+    def _show_failure(self, e: Exception) -> None:
+        if not isinstance(e, OSError):
+            traceback.print_exception(e)
+        self.stack.setCurrentWidget(self.setup)
+        self.setup.show_offline(e)
+
     async def enter_workspace(self) -> None:
         self.stack.setCurrentWidget(self.workspace)
         self.workspace.setFocus()  # ログイン画面から移ったフォーカスが、関係のないボタンに残らないように
         self.sidebar.set_loading("チャットを読み込んでいます…")
         session = self._session
-        me = await self.core.me()
-        chats = await self.core.chats()
+        try:
+            me = await self.core.me()
+            chats = await self.core.chats()
+        except Exception as e:
+            if session == self._session:
+                self._show_failure(e)
+            return
         if session != self._session:  # 読み込んでいる間にログアウトした
             return
         self.me, self.chats = me, chats
@@ -255,7 +265,9 @@ class MainWindow(QMainWindow):
             return
         rows = []
         for it in items:
-            rows.append(self.queue.add((chat.id, it.msg_id), it, chat))
+            row = self.queue.add((chat.id, it.msg_id), it, chat)
+            row.force = force  # 再取得のときも同じ条件で保存する
+            rows.append(row)
             self.media.set_dl_state(it.key, "waiting")
         task = spawn(self._download(chat, items, rows, force), self.toast_error)
         self._saving.add(task)
@@ -263,13 +275,13 @@ class MainWindow(QMainWindow):
 
     def _retry(self, rows) -> None:
         """失敗・中止した行をもう一度保存する。チャットごとにまとめて渡す。"""
-        by_chat: dict[int, tuple[ChatItem, list[MediaItem]]] = {}
+        groups: dict[tuple[int, bool], tuple[ChatItem, list[MediaItem]]] = {}
         for r in rows:
             if not r.retryable:
                 continue
-            by_chat.setdefault(r.chat.id, (r.chat, []))[1].append(r.item)
-        for chat, items in by_chat.values():
-            self.enqueue(chat, items)
+            groups.setdefault((r.chat.id, r.force), (r.chat, []))[1].append(r.item)
+        for (_, force), (chat, items) in groups.items():
+            self.enqueue(chat, items, force=force)
 
     async def _download(self, chat: ChatItem, items: list[MediaItem], rows, force: bool) -> None:
         reporter = Reporter(self, chat.id)

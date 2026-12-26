@@ -69,6 +69,8 @@ class Store:
         self._upsert(chat_id, msg_id, media_id, str(path), size, "done", None)
 
     def mark_failed(self, chat_id: int, msg_id: int, media_id: int | None, error: str) -> None:
+        if self.done_path(chat_id, msg_id):  # もう一度保存するのに失敗しても、前に保存したものは残っている
+            return
         self._upsert(chat_id, msg_id, media_id, None, None, "failed", error)
 
     def _upsert(self, chat_id, msg_id, media_id, path, size, status, error) -> None:

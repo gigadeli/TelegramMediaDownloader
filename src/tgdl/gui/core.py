@@ -186,7 +186,13 @@ class Core(QObject):
             raise LoginError(f"試行回数が多すぎます。{e.seconds} 秒後にもう一度試してください。")
         self._phone = phone
 
+    async def _ensure_connected(self) -> None:
+        """入力している間に通信が切れていたら、つなぎ直す。"""
+        if not self.client.is_connected():
+            await self.client.connect()
+
     async def sign_in_code(self, code: str) -> None:
+        await self._ensure_connected()
         try:
             await self.client.sign_in(phone=self._phone, code=code.strip())
         except errors.SessionPasswordNeededError:
@@ -197,13 +203,15 @@ class Core(QObject):
             raise LoginError("コードの期限が切れました。電話番号からやり直してください。")
 
     async def sign_in_password(self, password: str) -> None:
+        await self._ensure_connected()
         try:
             await self.client.sign_in(password=password)
         except errors.PasswordHashInvalidError:
             raise LoginError("パスワードが違います。")
 
     async def log_out(self) -> None:
-        await self.client.log_out()
+        if not await self.client.log_out():  # 断られると Telethon は接続を閉じない
+            await self.client.disconnect()
         self.client = None
         self._phone = None
         if self.store is not None:

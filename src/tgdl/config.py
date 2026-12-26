@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass, field
 from importlib import resources
@@ -66,14 +67,35 @@ def account_home(home: Path, account_id: int) -> Path:
     個人チャットの投稿番号はアカウントごとに振られるので、共有すると別の投稿を「保存済み」と取り違える。
     最初に使ったアカウントは、これまでどおりアプリフォルダの直下を使う（既存の履歴を引き継ぐ）。
     """
-    mark = home / "account.json"
-    try:
-        first = json.loads(mark.read_text(encoding="utf-8"))["first"]
-    except (OSError, ValueError, KeyError, TypeError):
-        first = account_id
-        home.mkdir(parents=True, exist_ok=True)
-        mark.write_text(json.dumps({"first": first}), encoding="utf-8")
+    first = _first_account(home / "account.json", account_id)
     return home if first == account_id else home / "accounts" / str(account_id)
+
+
+def _first_account(mark: Path, account_id: int) -> int:
+    """最初に使ったアカウントの番号。記録がまだ無いときだけ、今のアカウントを書き込む。
+
+    読めないだけのとき（ほかのソフトが使用中など）に書き直すと、別のアカウントが履歴を引き継いでしまう。
+    """
+    for delay in (0.1, 0.2, 0.4, None):
+        try:
+            try:
+                text = mark.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                mark.parent.mkdir(parents=True, exist_ok=True)
+                tmp = mark.with_name(mark.name + ".tmp")
+                tmp.write_text(json.dumps({"first": account_id}), encoding="utf-8")
+                os.replace(tmp, mark)  # 書きかけの状態を残さない
+                return account_id
+            return int(json.loads(text)["first"])
+        except OSError as e:
+            if delay is None:
+                raise ConfigError(f"アカウントの記録を読み書きできません。少し待ってからやり直してください: {mark}\n{e}") from e
+            time.sleep(delay)
+        except (ValueError, KeyError, TypeError) as e:
+            raise ConfigError(
+                f"アカウントの記録が壊れています: {mark}\n"
+                "このファイルを消してやり直してください（次に使うアカウントが、これまでの保存履歴を引き継ぎます）。"
+            ) from e
 
 
 def check_root(text: str) -> Path:

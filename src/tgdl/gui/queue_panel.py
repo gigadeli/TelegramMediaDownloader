@@ -34,6 +34,7 @@ class QueueRow(QWidget):
         self.path: str | None = None
         self.task = None                 # 保存しているタスク（中止に使う）
         self.cancel_requested = False    # タスクができる前に中止された
+        self.force = False               # 保存済みでも保存し直す（「もう一度保存」）
         self.changed = lambda: None      # 状態が変わったら QueuePanel に知らせる
         self.retry = lambda: None        # 失敗・中止した行をクリックしたとき
         self.view = view
