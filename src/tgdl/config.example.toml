@@ -26,5 +26,8 @@ types = ["photo", "video", "document", "audio", "voice", "animation"]
 # 大きな動画が速くなります。増やしすぎると Telegram から待機を指示されやすくなります
 parallel = 4
 
+# 別の投稿やチャットから保存した同じファイルを飛ばす（転送された投稿など）。false で投稿ごとに保存する
+skip_duplicates = true
+
 # これより長い FloodWait（秒）を指示されたら、待たずに中断する
 max_flood_wait = 300

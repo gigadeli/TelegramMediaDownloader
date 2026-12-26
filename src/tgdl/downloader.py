@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -139,7 +140,8 @@ class Downloader:
     async def download_message(self, chat: ChatInfo, msg, kinds: tuple[str, ...] | None = None) -> Result:
         """1 件を保存する。このタスクを cancel() すると、途中のファイルを消して「中止」を知らせる。"""
         try:
-            async with self._sem:
+            # 同じファイルは 1 件ずつ。先のものが終わってから、重複かどうかを確かめる（待つ間は同時保存の枠を使わない）
+            async with self._media_turn(msg), self._sem:
                 try:
                     result = await self._download_one(chat, msg, kinds)
                 except Exception as e:  # 1 件の失敗で全体を止めない
@@ -151,6 +153,14 @@ class Downloader:
             raise
         self.reporter.finish(msg.id, result)
         return result
+
+    @property
+    def _skip_duplicates(self) -> bool:
+        return self.cfg.skip_duplicates and not self.force
+
+    def _media_turn(self, msg):
+        info = media_info(msg) if self._skip_duplicates else None
+        return self.store.media_lock(info.media_id) if info else nullcontext()
 
     def _reserve(self, path: Path) -> Path:
         """同時に走る他のダウンロードとも重ならないファイル名を確保する。"""
@@ -171,6 +181,12 @@ class Downloader:
             done = self.store.done_path(chat.id, msg.id)
             if done:
                 return Result(msg.id, "skipped", path=done, reason="保存済み")
+        if self._skip_duplicates:
+            same = self.store.find_media(info.media_id)
+            if same:
+                # この投稿も保存済みとして記録する（一覧に「保存済み」と出し、場所も開けるように）
+                self.store.mark_done(chat.id, msg.id, info.media_id, same, same.stat().st_size)
+                return Result(msg.id, "skipped", path=same, reason="同じファイルを保存済み")
 
         target = build_path(
             self.root,

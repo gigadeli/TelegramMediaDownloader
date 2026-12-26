@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -89,6 +90,17 @@ class SettingsDialog(QDialog):
         holder3 = QWidget()
         holder3.setLayout(par)
         form.addRow(label("大きなファイルの分割数", "muted"), holder3)
+
+        self.skip_duplicates = QCheckBox("同じファイルを保存済みなら飛ばす")
+        self.skip_duplicates.setChecked(cfg.skip_duplicates)
+        dup = QVBoxLayout()
+        dup.setContentsMargins(0, 0, 0, 0)
+        dup.setSpacing(6)
+        dup.addWidget(self.skip_duplicates)
+        dup.addWidget(label("転送された投稿など、別のチャットで保存したファイルも対象です。", "faint", wrap=True))
+        holder4 = QWidget()
+        holder4.setLayout(dup)
+        form.addRow(label("重複", "muted"), holder4)
         v.addLayout(form)
 
         self.error = label("", "error", wrap=True)
@@ -141,6 +153,7 @@ class SettingsDialog(QDialog):
                 "template": self.template.text().strip(),
                 "concurrency": self.concurrency.value(),
                 "parallel": self.parallel.value(),
+                "skip_duplicates": self.skip_duplicates.isChecked(),
             },
         )
         self.accept()

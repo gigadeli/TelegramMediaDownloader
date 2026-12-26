@@ -49,6 +49,7 @@ class Config:
     types: tuple[str, ...] = DEFAULT_TYPES
     max_flood_wait: int = 300
     parallel: int = 4  # 大きなファイルを何本に分けて同時に取るか（1 で分割しない）
+    skip_duplicates: bool = True  # 別の投稿から保存した同じファイルを飛ばす
     home: Path = field(default_factory=app_dir)
 
     @property
@@ -199,6 +200,10 @@ def load(path: Path | None = None) -> Config:
     if not 1 <= parallel <= 8:
         raise ConfigError("parallel は 1〜8 にしてください。")
 
+    skip_duplicates = dl.get("skip_duplicates", True)
+    if not isinstance(skip_duplicates, bool):
+        raise ConfigError("skip_duplicates は true か false にしてください。")
+
     return Config(
         api_id=api_id,
         api_hash=api_hash,
@@ -208,5 +213,6 @@ def load(path: Path | None = None) -> Config:
         types=types,
         max_flood_wait=int(dl.get("max_flood_wait", 300)),
         parallel=parallel,
+        skip_duplicates=skip_duplicates,
         home=path.parent,
     )
